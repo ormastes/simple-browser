@@ -3,4 +3,4 @@
 #![allow(unnamed_duplicate_typed_args)]
 # Compatibility re-export for legacy examples.browser logging imports.
 
-use common.web.logging.{Logger, LogLevel}
+export use common.web.logging.{Logger, LogLevel}

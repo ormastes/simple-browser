@@ -6,9 +6,9 @@
 # Builds confidence in the runnable browser skeleton without depending on the
 # full historical test runner command path.
 
-use examples.browser.shared.config.{load_config}
-use examples.browser.transform.pipeline.{RenderPipeline}
-use examples.browser.shared.logging.{Logger, LogLevel}
+use shared.config.{load_config}
+use transform.pipeline.{RenderPipeline}
+use shared.logging.{Logger, LogLevel}
 
 fn main():
     val config = load_config("examples/browser/config.sdn")
