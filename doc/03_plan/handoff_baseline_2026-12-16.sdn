@@ -1,0 +1,15 @@
+baseline:
+  destination_repo: https://github.com/ormastes/simple-browser
+  destination_branch: main
+  donor_repo: https://github.com/ormastes/simple
+  donor_branch: release/1.0.0
+  donor_commit: e4b3a8fa0fbc2dae61c081ce1db44860a0d17571
+  donor_path: src/app/browser
+  donor_files: 38
+  upstream_base_commit: 4d8394fcbc06c317b04c9242ba7de3abb49397d5
+  tested_sdk: rc-1.0.0-rc.74
+  tested_target: linux-aarch64
+
+sdk_compile_proofs |label, source_path, exit_code, smf_sha256|
+  browser_leaf, src/app/browser/browser_types.spl, 0, 7abf723d679af9b091503034213e5158440e3abfdc21b8460816d081de641af2
+  deliberate_fail, /tmp/repo-split-phase1-rest-20261216/proof-out/deliberate_fail.spl, 1, none
