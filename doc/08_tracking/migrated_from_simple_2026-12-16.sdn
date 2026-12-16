@@ -1,0 +1,22 @@
+# Tracking DB Migration Manifest (simple-browser)
+
+migration_metadata |key, value|
+    destination_repo, https://github.com/ormastes/simple-browser
+    donor_repo, https://github.com/ormastes/simple
+    donor_branch, release/1.0.0
+    donor_sha, a7f8889c39a5d5fd9b37a76ab9a1410e2cac4211
+    migrated_at, 2026-12-16
+    migrated_bugs, 3
+    migrated_todos, 5
+
+migrated_bugs |bug_id, status, severity, source_shard|
+    browser_has_no_vulkan_render_lane_2026-08-15, open, P3, doc/08_tracking/bug/db/browser_has_no_vulkan_render_lane_2026-08-15.sdn
+    html_css_full_goal_fixture_render_credit_2026-11-30, open, P3, doc/08_tracking/bug/db/html_css_full_goal_fixture_render_credit_2026-11-30.sdn
+    web_request_port_evidence_authenticity_2026-08-25, open, P3, doc/08_tracking/bug/db/web_request_port_evidence_authenticity_2026-08-25.sdn
+
+migrated_todos |todo_id, status, priority, linked_bug_id|
+    803, open, P3, 
+    987, open, P3, 
+    1308, open, P3, browser_has_no_vulkan_render_lane_2026-08-15
+    1340, open, P3, html_css_full_goal_fixture_render_credit_2026-11-30
+    1435, open, P3, web_request_port_evidence_authenticity_2026-08-25
