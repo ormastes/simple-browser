@@ -274,10 +274,36 @@ fn _percentile_f64(values: [f64], pct: f64) -> f64:
 fn _now_ms() -> f64:
     time_now_unix_micros().to_f64() / 1000.0
 
+fn _is_windows_drive_path(norm: text) -> bool:
+    if norm.byte_len() < 2:
+        return false
+    val cps = text_codepoints(norm)
+    if cps.len() < 2:
+        return false
+    val c0 = cps[0]
+    val is_alpha = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)
+    if not is_alpha or cps[1] != 58:
+        return false
+    if cps.len() == 2:
+        return true
+    cps[2] == 47
+
 fn _abs_path(path: text) -> text:
-    if path.starts_with("/"):
-        return path
-    cwd() + "/" + path
+    val norm = path.replace("\\", "/")
+    if norm.starts_with("/") or norm.starts_with("//") or _is_windows_drive_path(norm):
+        return norm
+    val base = cwd().replace("\\", "/")
+    if base.ends_with("/"):
+        return base + norm
+    base + "/" + norm
+
+fn _file_uri(abs_path: text) -> text:
+    val norm = _abs_path(abs_path)
+    if norm.starts_with("file://"):
+        return norm
+    if norm.starts_with("/"):
+        return "file://" + norm
+    "file:///" + norm
 
 fn _browser_home_chrome_css() -> text:
     var s = css_reset() + css_dark_theme() + css_for_components(["card"])
@@ -361,19 +387,30 @@ pub fn discover_chrome_executable() -> text:
     if env_compare != "" and file_exists(env_compare):
         return env_compare
     val home = env_get("HOME")
+    val userprofile = env_get("USERPROFILE")
+    val localappdata = env_get("LOCALAPPDATA")
     var candidates: [text] = []
+    if host_os() == "windows":
+        candidates.push("C:/Program Files/Google/Chrome/Application/chrome.exe")
+        candidates.push("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe")
+        if localappdata != "":
+            candidates.push(localappdata.replace("\\", "/") + "/Google/Chrome/Application/chrome.exe")
+        candidates.push("C:/Program Files/Chromium/Application/chrome.exe")
+        if userprofile != "":
+            candidates.push(userprofile.replace("\\", "/") + "/AppData/Local/Google/Chrome/Application/chrome.exe")
     if home != "":
         candidates.push(home + "/.cache/ms-playwright/chromium-1255/chrome-linux-arm64/chrome")
         candidates.push(home + "/.cache/ms-playwright/chromium-1255/chrome-linux/chrome")
         candidates.push(home + "/.cache/ms-playwright/chromium-1148/chrome-linux/chrome")
+    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium")
     candidates.push("/usr/bin/google-chrome")
     candidates.push("/usr/bin/google-chrome-stable")
     candidates.push("/usr/bin/chromium")
     candidates.push("/usr/bin/chromium-browser")
     candidates.push("/snap/bin/chromium")
-    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium")
     candidates.push("C:/Program Files/Google/Chrome/Application/chrome.exe")
+    candidates.push("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe")
     var i = 0
     while i < candidates.len():
         val p = candidates[i]
@@ -384,7 +421,8 @@ pub fn discover_chrome_executable() -> text:
 
 pub fn default_bench_config() -> BenchConfig:
     val discovered = discover_chrome_executable()
-    val chrome_bin = if discovered != "": discovered else: DEFAULT_CHROME_BIN
+    val os_default = if host_os() == "windows": "C:/Program Files/Google/Chrome/Application/chrome.exe" else: DEFAULT_CHROME_BIN
+    val chrome_bin = if discovered != "": discovered else: os_default
     BenchConfig(
         viewport: BenchViewport(width: Length(value: 1280), height: Length(value: 720)),
         warmup_iters: Count(value: 1),
@@ -411,7 +449,7 @@ fn _resolve_fixture_html(spec: BenchFixtureSpec, materialized_dir: text) -> Resu
     if not file_exists(spec.html_path):
         return Err("missing fixture HTML: " + spec.html_path)
     val html = file_read(spec.html_path)
-    if html.len() == 0:
+    if html.byte_len() == 0:
         return Err("empty fixture HTML: " + spec.html_path)
     Ok(_ResolvedFixture(html: html, html_path: spec.html_path))
 
@@ -563,6 +601,7 @@ fn _run_chrome_fixture(chrome_bin: text, fixture_name: text, html_path: text, pn
             png_path: png_path, png_sha256: "", pixels: []
         )
     val abs_html = _abs_path(html_path)
+    val html_uri = _file_uri(abs_html)
     val abs_png = _abs_path(png_path)
     val win_arg = "--window-size=" + w.to_text() + "," + h.to_text()
     val runs = if total_iters > 0: total_iters else: 1
@@ -578,7 +617,7 @@ fn _run_chrome_fixture(chrome_bin: text, fixture_name: text, html_path: text, pn
             "--no-default-browser-check", "--hide-scrollbars",
             win_arg, "--force-device-scale-factor=1",
             "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
-            "--screenshot=" + abs_png, "file://" + abs_html
+            "--screenshot=" + abs_png, html_uri
         ], CHROME_TIMEOUT_MS, CHROME_OUTPUT_LIMIT)
         val dt = _now_ms() - t0
         if exit_code != 0:
@@ -595,7 +634,7 @@ fn _run_chrome_fixture(chrome_bin: text, fixture_name: text, html_path: text, pn
     if warm_samples.len() == 0:
         warm_samples.push(cold_ms)
     val digest = file_hash_sha256_or_empty(abs_png)
-    if digest.len() != 64:
+    if digest.byte_len() != 64:
         return _ChromeRunResult(
             ok: false, error_msg: "Chrome PNG SHA-256 missing for " + abs_png,
             cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
