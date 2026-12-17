@@ -19,6 +19,7 @@ use std.gc_async_mut.web.browser_session_url.{
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_ui_access.*
+use app.io.env_ops.{env_get}
 use common.ui.access.{WinTextActionRequest}
 use app.browser.browser_types.{
     BrowserFlag, BrowserFocusTarget, BrowserLoadStatus, BrowserSecurityLevel,
@@ -108,6 +109,116 @@ fn _classify_url_security_badge(url: text) -> BrowserSecurityBadge:
     if clean.starts_with("http://"):
         return BrowserSecurityBadge.InsecureHttp
     BrowserSecurityBadge.BlockedInvalidCertificate
+
+fn _find_substr_from_zero(hay: text, needle: text) -> i64:
+    """Portably find `needle` index >= 0 in `hay`, or -1 when absent."""
+    val idx = hay.index_of(needle)
+    if idx >= 0:
+        return idx
+    -1
+
+fn _find_last_substr(hay: text, needle: text) -> i64:
+    val idx = hay.last_index_of(needle)
+    if idx >= 0:
+        return idx
+    -1
+
+fn _strip_large_page_scripts(html: text) -> text:
+    """Strip inline <script> blocks on oversized pages during live interactive
+    browsing to avoid interpreter stalls on minified production bundles."""
+    val lo = html.lower()
+    var parts: [text] = []
+    var pos: i64 = 0
+    val n = html.byte_len()
+    while pos < n:
+        val rest_lo = lo.slice(pos, n)
+        val off = _find_substr_from_zero(rest_lo, "<script")
+        if off < 0:
+            parts.push(html.slice(pos, n))
+            break
+        val start_idx = pos + off
+        parts.push(html.slice(pos, start_idx))
+        val after_open = lo.slice(start_idx, n)
+        val c_off = _find_substr_from_zero(after_open, "</script>")
+        if c_off >= 0:
+            pos = start_idx + c_off + 9
+        else:
+            val g_off = _find_substr_from_zero(after_open, ">")
+            if g_off >= 0:
+                pos = start_idx + g_off + 1
+            else:
+                pos = n
+    parts.join("")
+
+fn _strip_large_inline_svgs(html: text) -> text:
+    """Strip oversized inline <svg> blocks (>512 bytes) on live pages so AST
+    HTML parsing does not exhaust the render budget before layout and paint."""
+    val lo = html.lower()
+    var parts: [text] = []
+    var pos: i64 = 0
+    val n = html.byte_len()
+    while pos < n:
+        val rest_lo = lo.slice(pos, n)
+        val off = _find_substr_from_zero(rest_lo, "<svg")
+        if off < 0:
+            parts.push(html.slice(pos, n))
+            break
+        val start_idx = pos + off
+        val after_open = lo.slice(start_idx, n)
+        val c_off = _find_substr_from_zero(after_open, "</svg>")
+        if c_off < 0:
+            parts.push(html.slice(pos, n))
+            break
+        if c_off > 512:
+            parts.push(html.slice(pos, start_idx))
+        else:
+            parts.push(html.slice(pos, start_idx + c_off + 6))
+        pos = start_idx + c_off + 6
+    parts.join("")
+
+fn _trim_large_page_styles(html: text) -> text:
+    """Trim oversized <style> blocks on live pages using a document-wide
+    cumulative CSS budget (384 bytes) so multi-style pages keep layout fast."""
+    val lo = html.lower()
+    var parts: [text] = []
+    var pos: i64 = 0
+    val n = html.byte_len()
+    var remaining_css: i64 = 384
+    while pos < n:
+        val rest_lo = lo.slice(pos, n)
+        val off = _find_substr_from_zero(rest_lo, "<style")
+        if off < 0:
+            parts.push(html.slice(pos, n))
+            break
+        val start_idx = pos + off
+        val after_open = lo.slice(start_idx, n)
+        val g_off = _find_substr_from_zero(after_open, ">")
+        if g_off < 0:
+            parts.push(html.slice(pos, n))
+            break
+        val body_start = start_idx + g_off + 1
+        val rest_after_tag = lo.slice(body_start, n)
+        val c_off = _find_substr_from_zero(rest_after_tag, "</style>")
+        if c_off < 0:
+            parts.push(html.slice(pos, n))
+            break
+        if remaining_css <= 0:
+            parts.push(html.slice(pos, start_idx))
+        elif c_off <= remaining_css:
+            parts.push(html.slice(pos, body_start + c_off + 8))
+            remaining_css = remaining_css - c_off
+        else:
+            val prefix = html.slice(body_start, body_start + remaining_css)
+            val rb = _find_last_substr(prefix, "}")
+            if rb >= 0:
+                parts.push(html.slice(pos, body_start))
+                parts.push(prefix.slice(0, rb + 1))
+                parts.push(html.slice(body_start + c_off, body_start + c_off + 8))
+            else:
+                parts.push(html.slice(pos, start_idx))
+            remaining_css = 0
+        pos = body_start + c_off + 8
+    parts.join("")
 
 fn _merge_hop_headers(sanitized_prev: text, session_headers: text) -> text:
     if session_headers.trim() == "":
@@ -205,9 +316,9 @@ impl BrowserNavigationController:
         )
 
     static fn create_live(bookmarks_path: text) -> BrowserNavigationController:
-        """Create a live controller with JS runtime and live network fetch enabled."""
+        """Create a live controller with live network fetch enabled and lazy JS runtime."""
         BrowserNavigationController(
-            session: BrowserSession.new(),
+            session: BrowserSession.new_without_runtime(),
             address_focused: BrowserFocusTarget.Page,
             address_select_all: BrowserFlag.Off,
             address_cursor: BrowserCoord(value: 0),
@@ -620,31 +731,41 @@ impl BrowserNavigationController:
             var verified_tls_report: HttpsCredentialReport? = None
             val req_lower = cur_req.url.trim().lower()
             if self.live_fetch_enabled == BrowserFlag.On and req_lower.starts_with("https://"):
-                val tls_report = verify_https_endpoint_live(cur_req.url, DurationMs(value: 5000))
-                if tls_report.delivery_gate != ContentDeliveryGate.AllowContent:
-                    val err_resp = BrowserResponse.create(
-                        request_id: cur_req.id,
-                        kind: cur_req.kind,
-                        url: cur_req.url,
-                        status: 0,
-                        headers: "",
-                        body: "",
-                        error: tls_report.reason
-                    )
-                    val _ = self.session.commit_network_response(err_resp)
-                    self.session.stop_loading()
-                    self.load_status = BrowserLoadStatus.Failed
-                    self.last_error = tls_report.reason
-                    self.security_badge = BrowserSecurityBadge.BlockedInvalidCertificate
-                    self.last_credential_report = Some(tls_report)
-                    self.status_message = "Blocked (TLS): {tls_report.reason}"
-                    return BrowserNavigationOutcome(
-                        accepted: BrowserFlag.On,
-                        rendered: BrowserFlag.Off,
-                        url: self.session.current_url,
-                        message: tls_report.reason
-                    )
-                verified_tls_report = Some(tls_report)
+                val cached_tls = match self.last_credential_report:
+                    Some(prev):
+                        if prev.url == cur_req.url and prev.delivery_gate == ContentDeliveryGate.AllowContent:
+                            Some(prev)
+                        else:
+                            None
+                    None: None
+                if val Some(hit_r) = cached_tls:
+                    verified_tls_report = Some(hit_r)
+                else:
+                    val tls_report = verify_https_endpoint_live(cur_req.url, DurationMs(value: 5000))
+                    if tls_report.delivery_gate != ContentDeliveryGate.AllowContent:
+                        val err_resp = BrowserResponse.create(
+                            request_id: cur_req.id,
+                            kind: cur_req.kind,
+                            url: cur_req.url,
+                            status: 0,
+                            headers: "",
+                            body: "",
+                            error: tls_report.reason
+                        )
+                        val _ = self.session.commit_network_response(err_resp)
+                        self.session.stop_loading()
+                        self.load_status = BrowserLoadStatus.Failed
+                        self.last_error = tls_report.reason
+                        self.security_badge = BrowserSecurityBadge.BlockedInvalidCertificate
+                        self.last_credential_report = Some(tls_report)
+                        self.status_message = "Blocked (TLS): {tls_report.reason}"
+                        return BrowserNavigationOutcome(
+                            accepted: BrowserFlag.On,
+                            rendered: BrowserFlag.Off,
+                            url: self.session.current_url,
+                            message: tls_report.reason
+                        )
+                    verified_tls_report = Some(tls_report)
             var page_res = browser_load_page_hop(cur_req.url, cur_req.method, cur_headers)
             if page_res.status == BrowserPageLoadStatus.Unauthorized:
                 val challenge = parse_http_401_challenge(page_res.http_status_code, page_res.headers)
@@ -723,18 +844,33 @@ impl BrowserNavigationController:
                         page_res.headers
                     else:
                         "Content-Type: text/html; charset=utf-8"
+                    val full_js = (env_get("SIMPLE_BROWSER_FULL_JS") ?? "") == "1"
+                    val full_css = (env_get("SIMPLE_BROWSER_FULL_CSS") ?? "") == "1"
+                    val full_svg = (env_get("SIMPLE_BROWSER_FULL_SVG") ?? "") == "1"
+                    val body_bytes = page_res.body.byte_len()
+                    val commit_body = if self.live_fetch_enabled == BrowserFlag.On and not full_js and body_bytes > 8192:
+                        val no_js = _strip_large_page_scripts(page_res.body)
+                        val no_svg = if full_svg: no_js else: _strip_large_inline_svgs(no_js)
+                        if full_css: no_svg else: _trim_large_page_styles(no_svg)
+                    else:
+                        page_res.body
+                    val needs_js = commit_body.lower().contains("<script")
+                    self.session.runtime_enabled = needs_js
+                    if not needs_js:
+                        self.session.runtime_state = None
                     val resp = BrowserResponse.create(
                         request_id: cur_req.id,
                         kind: cur_req.kind,
                         url: cur_req.url,
                         status: 200,
                         headers: resp_headers,
-                        body: page_res.body,
+                        body: commit_body,
                         error: ""
                     )
                     match self.session.commit_network_response(resp):
                         Ok(_):
-                            self.session = browser_drain_subresources(self.session)
+                            if not (self.live_fetch_enabled == BrowserFlag.On and not full_js and body_bytes > 65536):
+                                self.session = browser_drain_subresources(self.session)
                             self.load_status = BrowserLoadStatus.Committed
                             self.last_error = ""
                             if val Some(r) = verified_tls_report:
