@@ -170,41 +170,41 @@ fn _aqua_light_render_snapshot() -> ThemeRenderSnapshot:
 
 fn _aqua_dark_render_snapshot() -> ThemeRenderSnapshot:
     val material = ThemeMaterialSemantics(
-        desktop_fill_rgba: 0xFF1A1B1Fu32,
-        window_fill_rgba: 0xFF222328u32,
-        active_title_fill_rgba: 0xFF2C2E35u32,
-        inactive_title_fill_rgba: 0xFF202126u32,
-        surface_alpha_milli: 880,
+        desktop_fill_rgba: 0xFF121212u32,
+        window_fill_rgba: 0xFF1E1E1Eu32,
+        active_title_fill_rgba: 0xFF181818u32,
+        inactive_title_fill_rgba: 0xFF181818u32,
+        surface_alpha_milli: 920,
         backdrop_blur_px: 20,
         backdrop_saturation_milli: 1200,
         border_width_px: 1,
-        border_rgba: 0xFF3E4049u32,
+        border_rgba: 0xFF2B2B2Bu32,
         corner_radius_px: 12,
         active_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 14, blur_radius_px: 30, spread_radius_px: 0, rgba: 0x58000000u32, inset: false)],
         inactive_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 6, blur_radius_px: 16, spread_radius_px: 0, rgba: 0x30000000u32, inset: false)],
         font_family: "\"Inter\", \"Plus Jakarta Sans\", \"Nunito\", system-ui, sans-serif",
         font_size_px: 13,
         font_weight: 400,
-        text_rgba: 0xFFF5F6F8u32,
-        secondary_text_rgba: 0xFFB4B8C4u32,
-        solid_fallback_rgba: 0xFF16171Bu32,
-        fallback_contrast_milli: 8500,
+        text_rgba: 0xFFD4D4D4u32,
+        secondary_text_rgba: 0xFF9D9D9Du32,
+        solid_fallback_rgba: 0xFF1E1E1Eu32,
+        fallback_contrast_milli: 11300,
         window_gradient_available: true,
-        window_gradient_start_rgba: 0xFF2B2D34u32,
-        window_gradient_end_rgba: 0xFF202126u32,
-        window_gradient_source_css: "linear-gradient(180deg, #2B2D34, #202126)"
+        window_gradient_start_rgba: 0xFF252526u32,
+        window_gradient_end_rgba: 0xFF1E1E1Eu32,
+        window_gradient_source_css: "linear-gradient(180deg, #252526, #1E1E1E)"
     )
     val mat_sha = theme_material_sha256(material)
     val src_sha = sha256_text("simple.browser.aqua_dark/v2|" + mat_sha)
     val css = [
         ":root {\n",
-        "  --bg: #16171B;\n",
-        "  --bg-card: #222328;\n",
-        "  --bg-card-hover: #30323A;\n",
-        "  --text: #F5F6F8;\n",
-        "  --text-dim: #B4B8C4;\n",
-        "  --border: #3E4049;\n",
-        "  --blue: #0A84FF;\n",
+        "  --bg: #1E1E1E;\n",
+        "  --bg-card: #252526;\n",
+        "  --bg-card-hover: #2D2D30;\n",
+        "  --text: #D4D4D4;\n",
+        "  --text-dim: #9D9D9D;\n",
+        "  --border: #2B2B2B;\n",
+        "  --blue: #0078D4;\n",
         "}\n"
     ].join("")
     ThemeRenderSnapshot(
@@ -214,50 +214,50 @@ fn _aqua_dark_render_snapshot() -> ThemeRenderSnapshot:
         source_manifest_sha256: src_sha,
         material_sha256: mat_sha,
         composed_css: css,
-        background_rgba: 0xFF1A1B1Fu32,
-        foreground_rgba: 0xFFF5F6F8u32,
-        accent_rgba: 0xFF0A84FFu32,
+        background_rgba: 0xFF181818u32,
+        foreground_rgba: 0xFFD4D4D4u32,
+        accent_rgba: 0xFF0078D4u32,
         material: material,
         semantic: ThemeSemanticColors()
     )
 
 fn _liquid_dark_render_snapshot() -> ThemeRenderSnapshot:
     val material = ThemeMaterialSemantics(
-        desktop_fill_rgba: 0xFF080D1Au32,
-        window_fill_rgba: 0xFF10192Du32,
-        active_title_fill_rgba: 0xFF16233Eu32,
-        inactive_title_fill_rgba: 0xFF10192Cu32,
-        surface_alpha_milli: 740,
+        desktop_fill_rgba: 0xFF0E0E10u32,
+        window_fill_rgba: 0xFF18181Bu32,
+        active_title_fill_rgba: 0xFF141417u32,
+        inactive_title_fill_rgba: 0xFF121214u32,
+        surface_alpha_milli: 780,
         backdrop_blur_px: 28,
-        backdrop_saturation_milli: 1900,
+        backdrop_saturation_milli: 1450,
         border_width_px: 1,
-        border_rgba: 0xFF2D4266u32,
+        border_rgba: 0xFF2E2E34u32,
         corner_radius_px: 22,
         active_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 16, blur_radius_px: 34, spread_radius_px: 0, rgba: 0x62000000u32, inset: false)],
         inactive_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 6, blur_radius_px: 18, spread_radius_px: 0, rgba: 0x34000000u32, inset: false)],
         font_family: "\"Inter\", \"Plus Jakarta Sans\", \"Nunito\", system-ui, sans-serif",
         font_size_px: 13,
         font_weight: 400,
-        text_rgba: 0xFFF4F8FFu32,
-        secondary_text_rgba: 0xFFA8BAD6u32,
-        solid_fallback_rgba: 0xFF0D1322u32,
-        fallback_contrast_milli: 9200,
+        text_rgba: 0xFFE5E5E7u32,
+        secondary_text_rgba: 0xFF9E9EA8u32,
+        solid_fallback_rgba: 0xFF18181Bu32,
+        fallback_contrast_milli: 13900,
         window_gradient_available: true,
-        window_gradient_start_rgba: 0xFF182644u32,
-        window_gradient_end_rgba: 0xFF0E172Au32,
-        window_gradient_source_css: "linear-gradient(180deg, #182644, #0E172A)"
+        window_gradient_start_rgba: 0xFF202024u32,
+        window_gradient_end_rgba: 0xFF18181Bu32,
+        window_gradient_source_css: "linear-gradient(180deg, #202024, #18181B)"
     )
     val mat_sha = theme_material_sha256(material)
     val src_sha = sha256_text("simple.browser.liquid_dark/v2|" + mat_sha)
     val css = [
         ":root {\n",
-        "  --bg: #0D1322;\n",
-        "  --bg-card: #141E34;\n",
-        "  --bg-card-hover: #1E2E4E;\n",
-        "  --text: #F4F8FF;\n",
-        "  --text-dim: #A8BAD6;\n",
-        "  --border: #2D4266;\n",
-        "  --blue: #54B2FF;\n",
+        "  --bg: #18181B;\n",
+        "  --bg-card: #202024;\n",
+        "  --bg-card-hover: #2A2A30;\n",
+        "  --text: #E5E5E7;\n",
+        "  --text-dim: #9E9EA8;\n",
+        "  --border: #2E2E34;\n",
+        "  --blue: #ADC6FF;\n",
         "}\n"
     ].join("")
     ThemeRenderSnapshot(
@@ -267,9 +267,9 @@ fn _liquid_dark_render_snapshot() -> ThemeRenderSnapshot:
         source_manifest_sha256: src_sha,
         material_sha256: mat_sha,
         composed_css: css,
-        background_rgba: 0xFF080D1Au32,
-        foreground_rgba: 0xFFF4F8FFu32,
-        accent_rgba: 0xFF54B2FFu32,
+        background_rgba: 0xFF0E0E10u32,
+        foreground_rgba: 0xFFE5E5E7u32,
+        accent_rgba: 0xFFADC6FFu32,
         material: material,
         semantic: ThemeSemanticColors()
     )
@@ -378,18 +378,19 @@ fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapsho
             bookmark_star_active: _c(0xFFD97706u32),
             content_fallback_bg: _c(well_bg)
         )
-    # Dark palettes: Graphite Charcoal (`aqua_dark`) vs Obsidian-Sapphire Glass (`liquid_dark`) vs Fluid/Aetheric
+    # Dark palettes: VS Code Dark Modern (`aqua_dark`) vs Obsidian Glass (`liquid_dark`) vs Fluid/Aetheric
     val is_liquid_dark = canonical_id == "liquid_dark"
     val is_aqua_dark = canonical_id == "aqua_dark"
     val is_fluid_dark = canonical_id == "fluid_dark"
-    val chrome_bg = if is_liquid_dark: 0xFF0B1426u32 elif is_aqua_dark: 0xFF222328u32 elif is_fluid_dark: 0xFF101828u32 else: 0xFF161B22u32
-    val border = if is_liquid_dark: 0xFF284573u32 elif is_aqua_dark: 0xFF3E4049u32 elif is_fluid_dark: 0xFF283A56u32 else: 0xFF30363Du32
-    val btn_bg = if is_liquid_dark: 0xFF152646u32 elif is_aqua_dark: 0xFF30323Au32 elif is_fluid_dark: 0xFF1B273Bu32 else: 0xFF21262Du32
-    val btn_hover = if is_liquid_dark: 0xFF1F3662u32 elif is_aqua_dark: 0xFF3E414Cu32 elif is_fluid_dark: 0xFF263752u32 else: 0xFF30363Du32
-    val addr_bg = if is_liquid_dark: 0xFF060B16u32 elif is_aqua_dark: 0xFF16171Bu32 elif is_fluid_dark: 0xFF0A101Au32 else: 0xFF0D1117u32
-    val bbar_bg = if is_liquid_dark: 0xFF081020u32 elif is_aqua_dark: 0xFF1C1D22u32 elif is_fluid_dark: 0xFF0D1524u32 else: 0xFF12171Eu32
-    val dim_txt = if is_liquid_dark: 0xFF9EC2E6u32 elif is_aqua_dark: 0xFFB4B8C4u32 else: 0xFFA8BAD6u32
-    val dark_accent = if is_liquid_dark: 0xFF38BDF8u32 elif is_aqua_dark: 0xFF0A84FFu32 else: snapshot.accent_rgba
+    val chrome_bg = if is_liquid_dark: 0xFF141416u32 elif is_aqua_dark: 0xFF181818u32 elif is_fluid_dark: 0xFF101828u32 else: 0xFF161B22u32
+    val border = if is_liquid_dark: 0xFF2E2E34u32 elif is_aqua_dark: 0xFF2B2B2Bu32 elif is_fluid_dark: 0xFF283A56u32 else: 0xFF30363Du32
+    val btn_bg = if is_liquid_dark: 0xFF26262Au32 elif is_aqua_dark: 0xFF2D2D2Du32 elif is_fluid_dark: 0xFF1B273Bu32 else: 0xFF21262Du32
+    val btn_hover = if is_liquid_dark: 0xFF323238u32 elif is_aqua_dark: 0xFF383838u32 elif is_fluid_dark: 0xFF263752u32 else: 0xFF30363Du32
+    val addr_bg = if is_liquid_dark: 0xFF1C1C20u32 elif is_aqua_dark: 0xFF1E1E1Eu32 elif is_fluid_dark: 0xFF0A101Au32 else: 0xFF0D1117u32
+    val bbar_bg = if is_liquid_dark: 0xFF18181Bu32 elif is_aqua_dark: 0xFF1F1F1Fu32 elif is_fluid_dark: 0xFF0D1524u32 else: 0xFF12171Eu32
+    val dim_txt = if is_liquid_dark: 0xFF9E9EA8u32 elif is_aqua_dark: 0xFF9D9D9Du32 else: 0xFFA8BAD6u32
+    val dark_accent = if is_liquid_dark: 0xFFADC6FFu32 elif is_aqua_dark: 0xFF0078D4u32 else: snapshot.accent_rgba
+    val int_badge = if is_liquid_dark: 0xFF232B3Eu32 else: 0xFF094771u32
     BrowserChromePaletteV1(
         chrome_bg: _c(chrome_bg),
         border: _c(border),
@@ -400,7 +401,7 @@ fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapsho
         addr_focused_border: _c(dark_accent),
         text_primary: _c(mat.text_rgba),
         text_dim: _c(dim_txt),
-        badge_internal: _c(0xFF1E3A5Fu32),
+        badge_internal: _c(int_badge),
         badge_secure: _c(0xFF166534u32),
         badge_insecure: _c(0xFF92400Eu32),
         badge_blocked: _c(0xFF991B1Bu32),
@@ -424,8 +425,8 @@ fn _build_composed_chrome_css(
     val dim = _argb_to_rgb_hex(palette.text_dim.value)
     val accent = _argb_to_rgb_hex(palette.addr_focused_border.value)
     val content_bg = _argb_to_rgb_hex(palette.content_fallback_bg.value)
-    val content_fg = if scheme == "light": "#0B1F33" else: "#F0F6FC"
-    val content_lede = if scheme == "light": "#33475B" else: "#CBD5E1"
+    val content_fg = if scheme == "light": "#0B1F33" else: "#D4D4D4"
+    val content_lede = if scheme == "light": "#33475B" else: "#9E9EA8"
     val wm_colors = WmChromeColors(
         desktop_bg: snapshot.material.desktop_fill_rgba,
         compositor_bg: snapshot.material.desktop_fill_rgba,
