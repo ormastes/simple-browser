@@ -32,11 +32,23 @@ use nogc_sync_mut.ui.studio_chrome_primitives.{
     studio_draw_icon_button, studio_draw_address_field, studio_draw_find_bar,
     studio_elide_multiscript_text
 }
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
     simple_web_last_layout_doc_bottom
 }
-use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.common.web.browser_renderer_protocol.{
+    browser_text_input_overlay_empty, BrowserTextInputOverlay
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_engine2d_active_overlay_set
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_node_for_route, be_dom_get_attr, be_dom_has_attr,
+    be_dom_get_text_content, be_dom_form_owner_route,
+    be_dom_implicit_submit_route_result
+}
 use std.gc_async_mut.web.browser_session_ui_access.*
 use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
 use app.browser.browser_types.{
@@ -97,8 +109,15 @@ use std.nogc_sync_mut.io.tcp.{
 use std.nogc_sync_mut.sffi.net.{io_tcp_write_text}
 use app.browser.gui_window.{
     browser_window_open_extent, browser_window_drawable_extent,
-    browser_window_present_frame, browser_window_sleep, browser_window_poll_event
+    browser_window_present_frame, browser_window_present_dirty_rect,
+    browser_window_sleep, browser_window_poll_event,
+    browser_window_poll_event_scaled, browser_window_set_decorations,
+    browser_window_drag, browser_window_drag_resize,
+    browser_window_set_minimized, browser_window_set_maximized,
+    browser_window_is_maximized, browser_window_scale_pointer,
+    browser_window_hit_test_resize_edge
 }
+use nogc_sync_mut.ui.gui_renderer.{GuiRenderer}
 
 # =========================================================================
 # Chrome Colors Resolved via `app.browser.gui_theme_v1.BrowserChromePaletteV1`
@@ -551,10 +570,28 @@ fn _target_has_hover_visual(kind: BrowserChromeTargetKind) -> bool:
         case BrowserChromeTargetKind.ContentViewport: false
         case BrowserChromeTargetKind.AddressInput: false
         case BrowserChromeTargetKind.SecurityBadge: false
-        case BrowserChromeTargetKind.BookmarkItem: false
-        case BrowserChromeTargetKind.FindInput: false
+        case BrowserChromeTargetKind.BookmarkBarItem: false
+        case BrowserChromeTargetKind.FindInputBox: false
         case BrowserChromeTargetKind.CaretSidebar: false
         case _: true
+
+fn _shell_byte_offset_to_cp(s: text, byte_off: i64) -> i64:
+    val n = s.byte_len()
+    val lim = if byte_off < 0: 0 elif byte_off > n: n else: byte_off
+    var i: i64 = 0
+    var cp: i64 = 0
+    while i < lim:
+        val b = s.byte_at(i).to_i64()
+        if b < 128:
+            i = i + 1
+        elif b < 224:
+            i = i + 2
+        elif b < 240:
+            i = i + 3
+        else:
+            i = i + 4
+        cp = cp + 1
+    cp
 
 fn _paint_address_field_onto_engine2d(
     mut eng: Engine2D,
@@ -572,36 +609,106 @@ fn _paint_address_field_onto_engine2d(
     val addr = layout.address_rect
     val badge_bg = _security_badge_color(summary.security_level, palette)
     val badge_icon = _security_action_id(summary.security_level)
+    val is_focused = summary.address_focused == BrowserFlag.On
     studio_draw_address_field(
         eng, fonts,
         badge.x.value.to_i64(), badge.y.value.to_i64(), badge.width.value.to_i64(), badge.height.value.to_i64(),
-        addr.x.value.to_i64(), addr.y.value.to_i64(), addr.width.value.to_i64(), addr.height.value.to_i64(),
-        is_liquid, summary.address_focused == BrowserFlag.On,
+        0, 0, 0, 0,
+        is_liquid, is_focused,
         badge_icon, summary.security_badge_label, badge_bg,
-        summary.address_draft, palette.addr_bg.value, border_c, accent_c, fg_c
+        "", palette.addr_bg.value, border_c, accent_c, fg_c
     )
-    if summary.address_focused == BrowserFlag.On and controller.address_select_all == BrowserFlag.On and summary.address_draft != "" and addr.width.value > 28 and addr.height.value > 12:
-        val max_sel_w = addr.width.value - 24
-        val raw_sel_w = studio_multiscript_text_width_px(summary.address_draft, fonts, 13).to_i32()
-        val sel_w = if raw_sel_w > max_sel_w: max_sel_w elif raw_sel_w < 8: 8 else: raw_sel_w
-        val sel_bg = (accent_c & 0x00FFFFFFu32) | 0x38000000u32
-        eng.draw_rounded_rect(addr.x.value + 10, addr.y.value + 5, sel_w + 4, addr.height.value - 10, 4, sel_bg)
-    elif summary.address_focused == BrowserFlag.On and controller.address_cursor.value >= 0 and controller.address_cursor.value < summary.address_draft.byte_len().to_i32() and addr.width.value > 28 and addr.height.value > 12:
-        val inner_rad: i32 = if is_liquid: 12 else: 8
-        eng.draw_rounded_rect(addr.x.value + 2, addr.y.value + 2, addr.width.value - 4, addr.height.value - 4, inner_rad, palette.addr_bg.value)
-        val max_w = (addr.width.value - 24).to_i64()
-        val shown = studio_elide_multiscript_text(summary.address_draft, fonts, 13, max_w)
-        studio_draw_multiscript_text(eng, fonts, addr.x.value.to_i64() + 12, addr.y.value.to_i64(), addr.height.value.to_i64(), shown, fg_c, 13)
-        var cur = controller.address_cursor.value.to_i64()
-        val shown_len = shown.byte_len()
-        if cur > shown_len:
-            cur = shown_len
-        if cur < 0:
-            cur = 0
-        val pref = if cur > 0: shown.slice(0, cur) else: ""
-        val cx = addr.x.value + 12 + studio_multiscript_text_width_px(pref, fonts, 13).to_i32()
-        if cx >= addr.x.value + 8 and cx < addr.x.value + addr.width.value - 6:
-            eng.draw_rect_filled(cx, addr.y.value + 6, 2, addr.height.value - 12, accent_c)
+    if addr.width.value > 0 and addr.height.value > 0:
+        val total_cp = _shell_byte_offset_to_cp(summary.address_draft, summary.address_draft.byte_len())
+        val (cur_cp, anc_cp) = if is_focused and controller.address_select_all == BrowserFlag.On and summary.address_draft != "":
+            (total_cp, 0)
+        elif is_focused:
+            val c = _shell_byte_offset_to_cp(summary.address_draft, controller.address_cursor.value.to_i64())
+            (c, c)
+        else:
+            (total_cp, total_cp)
+        val addr_state = StudioTextFieldState(
+            text: summary.address_draft,
+            cursor_cp: cur_cp,
+            sel_anchor_cp: anc_cp,
+            scroll_x_px: 0,
+            focused: is_focused,
+            placeholder: "Search or enter address",
+            is_password: false
+        )
+        studio_draw_text_field_fast(
+            eng, fonts,
+            addr.x.value.to_i64(), addr.y.value.to_i64(),
+            addr.width.value.to_i64(), addr.height.value.to_i64(),
+            addr_state, is_liquid,
+            palette.addr_bg.value, border_c, accent_c, fg_c, palette.text_dim.value,
+            13
+        )
+
+fn _paint_find_bar_onto_engine2d(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    is_liquid: bool,
+    layout: BrowserChromeLayout,
+    tabs_find: BrowserTabAndFindState,
+    palette: BrowserChromePaletteV1
+):
+    val fb = layout.find_bar_rect
+    if fb.width.value <= 0 or fb.height.value <= 0:
+        return
+    val chrome_bg = palette.chrome_bg.value
+    val border_c = palette.border.value
+    val fg_c = palette.text_primary.value
+    val dim_c = palette.text_dim.value
+    val accent_c = palette.addr_focused_border.value
+    val fbs = tabs_find.find_bar
+    val find_in = layout.find_input_rect
+    val find_focused = fbs.focused == BrowserFlag.On
+    val total_m = fbs.total_matches.value.to_i64()
+    val active_m = fbs.active_match.value.to_i64()
+    studio_draw_find_bar(
+        eng, fonts,
+        fb.x.value.to_i64(), fb.y.value.to_i64(), fb.width.value.to_i64(), fb.height.value.to_i64(),
+        find_in.x.value.to_i64(), find_in.y.value.to_i64(), 0, 0,
+        layout.find_prev_rect.x.value.to_i64(), layout.find_prev_rect.y.value.to_i64(),
+        layout.find_prev_rect.width.value.to_i64(), layout.find_prev_rect.height.value.to_i64(),
+        layout.find_next_rect.x.value.to_i64(), layout.find_next_rect.y.value.to_i64(),
+        layout.find_next_rect.width.value.to_i64(), layout.find_next_rect.height.value.to_i64(),
+        layout.find_close_rect.x.value.to_i64(), layout.find_close_rect.y.value.to_i64(),
+        layout.find_close_rect.width.value.to_i64(), layout.find_close_rect.height.value.to_i64(),
+        is_liquid, find_focused,
+        fbs.query, active_m, total_m,
+        chrome_bg, palette.addr_bg.value, palette.btn_hover.value, border_c, accent_c, fg_c, dim_c
+    )
+    if find_in.width.value > 0 and find_in.height.value > 0:
+        val f_cp = _shell_byte_offset_to_cp(fbs.query, fbs.query.byte_len())
+        val find_state = StudioTextFieldState(
+            text: fbs.query,
+            cursor_cp: f_cp,
+            sel_anchor_cp: f_cp,
+            scroll_x_px: 0,
+            focused: find_focused,
+            placeholder: "Find in page",
+            is_password: false
+        )
+        studio_draw_text_field_fast(
+            eng, fonts,
+            find_in.x.value.to_i64(), find_in.y.value.to_i64(),
+            find_in.width.value.to_i64(), find_in.height.value.to_i64(),
+            find_state, is_liquid,
+            palette.addr_bg.value, border_c, accent_c, fg_c, dim_c,
+            12
+        )
+        if fbs.query != "" or total_m > 0:
+            val mbadge = if total_m > 0: "{active_m + 1} / {total_m}" else: "0 / 0"
+            val mbadge_w = studio_multiscript_text_width_px(mbadge, fonts, 12)
+            if find_in.width.value.to_i64() > mbadge_w + 24:
+                studio_draw_multiscript_text(
+                    eng, fonts,
+                    find_in.x.value.to_i64() + find_in.width.value.to_i64() - mbadge_w - 10,
+                    find_in.y.value.to_i64(), find_in.height.value.to_i64(),
+                    mbadge, dim_c, 12
+                )
 
 fn _paint_hover_target_onto_engine2d(
     mut eng: Engine2D,
@@ -866,24 +973,7 @@ fn _paint_chrome_onto_engine2d(
             )
             i = i + 1
 
-    val fb = layout.find_bar_rect
-    if fb.width.value > 0 and fb.height.value > 0:
-        val fbs = tabs_find.find_bar
-        studio_draw_find_bar(
-            eng, fonts,
-            fb.x.value.to_i64(), fb.y.value.to_i64(), fb.width.value.to_i64(), fb.height.value.to_i64(),
-            layout.find_input_rect.x.value.to_i64(), layout.find_input_rect.y.value.to_i64(),
-            layout.find_input_rect.width.value.to_i64(), layout.find_input_rect.height.value.to_i64(),
-            layout.find_prev_rect.x.value.to_i64(), layout.find_prev_rect.y.value.to_i64(),
-            layout.find_prev_rect.width.value.to_i64(), layout.find_prev_rect.height.value.to_i64(),
-            layout.find_next_rect.x.value.to_i64(), layout.find_next_rect.y.value.to_i64(),
-            layout.find_next_rect.width.value.to_i64(), layout.find_next_rect.height.value.to_i64(),
-            layout.find_close_rect.x.value.to_i64(), layout.find_close_rect.y.value.to_i64(),
-            layout.find_close_rect.width.value.to_i64(), layout.find_close_rect.height.value.to_i64(),
-            is_liquid, fbs.focused == BrowserFlag.On,
-            fbs.query, fbs.active_match.value.to_i64(), fbs.total_matches.value.to_i64(),
-            chrome_bg, palette.addr_bg.value, palette.btn_hover.value, border_c, accent_c, fg_c, dim_c
-        )
+    _paint_find_bar_onto_engine2d(eng, fonts, is_liquid, layout, tabs_find, palette)
 
     val sb = layout.status_bar_rect
     if sb.width.value > 0 and sb.height.value > 0:
@@ -915,6 +1005,227 @@ fn _paint_chrome_onto_engine2d(
 fn _bump_rev(r: BrowserFrameRevision) -> BrowserFrameRevision:
     BrowserFrameRevision(value: r.value + 1)
 
+fn _rect_union_i32(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> (i32, i32, i32, i32):
+    if aw <= 0 or ah <= 0:
+        return (bx, by, bw, bh)
+    if bw <= 0 or bh <= 0:
+        return (ax, ay, aw, ah)
+    val min_x = if ax < bx: ax else: bx
+    val min_y = if ay < by: ay else: by
+    val max_x = if ax + aw > bx + bw: ax + aw else: bx + bw
+    val max_y = if ay + ah > by + bh: ay + ah else: by + bh
+    (min_x, min_y, max_x - min_x, max_y - min_y)
+
+fn _hover_target_patch_rect(layout: BrowserChromeLayout, kind: BrowserChromeTargetKind, tab_idx: i32) -> (bool, i32, i32, i32, i32):
+    match kind:
+        case BrowserChromeTargetKind.None: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.ContentViewport: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.AddressInput: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.SecurityBadge: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.BookmarkBarItem: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.FindInputBox: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.CaretSidebar: (true, 0, 0, 0, 0)
+        case BrowserChromeTargetKind.BackButton:
+            (true, layout.back_rect.x.value, layout.back_rect.y.value, layout.back_rect.width.value, layout.back_rect.height.value)
+        case BrowserChromeTargetKind.ForwardButton:
+            (true, layout.forward_rect.x.value, layout.forward_rect.y.value, layout.forward_rect.width.value, layout.forward_rect.height.value)
+        case BrowserChromeTargetKind.RefreshOrStopButton:
+            (true, layout.refresh_rect.x.value, layout.refresh_rect.y.value, layout.refresh_rect.width.value, layout.refresh_rect.height.value)
+        case BrowserChromeTargetKind.HomeButton:
+            (true, layout.home_rect.x.value, layout.home_rect.y.value, layout.home_rect.width.value, layout.home_rect.height.value)
+        case BrowserChromeTargetKind.GoButton:
+            (true, layout.go_rect.x.value, layout.go_rect.y.value, layout.go_rect.width.value, layout.go_rect.height.value)
+        case BrowserChromeTargetKind.FindToggleButton:
+            (true, layout.find_toggle_rect.x.value, layout.find_toggle_rect.y.value, layout.find_toggle_rect.width.value, layout.find_toggle_rect.height.value)
+        case BrowserChromeTargetKind.BookmarkToggleButton:
+            (true, layout.bookmark_toggle_rect.x.value, layout.bookmark_toggle_rect.y.value, layout.bookmark_toggle_rect.width.value, layout.bookmark_toggle_rect.height.value)
+        case BrowserChromeTargetKind.OverflowMenuButton:
+            (true, layout.overflow_menu_rect.x.value, layout.overflow_menu_rect.y.value, layout.overflow_menu_rect.width.value, layout.overflow_menu_rect.height.value)
+        case BrowserChromeTargetKind.NewTabButton:
+            (true, layout.new_tab_rect.x.value, layout.new_tab_rect.y.value, layout.new_tab_rect.width.value, layout.new_tab_rect.height.value)
+        case BrowserChromeTargetKind.WindowMinimizeButton:
+            val r0 = _rect_union_i32(
+                layout.window_min_rect.x.value, layout.window_min_rect.y.value, layout.window_min_rect.width.value, layout.window_min_rect.height.value,
+                layout.window_max_rect.x.value, layout.window_max_rect.y.value, layout.window_max_rect.width.value, layout.window_max_rect.height.value
+            )
+            val r1 = _rect_union_i32(
+                r0.0, r0.1, r0.2, r0.3,
+                layout.window_close_rect.x.value, layout.window_close_rect.y.value, layout.window_close_rect.width.value, layout.window_close_rect.height.value
+            )
+            (true, r1.0, r1.1, r1.2, r1.3)
+        case BrowserChromeTargetKind.WindowMaximizeButton:
+            val r0 = _rect_union_i32(
+                layout.window_min_rect.x.value, layout.window_min_rect.y.value, layout.window_min_rect.width.value, layout.window_min_rect.height.value,
+                layout.window_max_rect.x.value, layout.window_max_rect.y.value, layout.window_max_rect.width.value, layout.window_max_rect.height.value
+            )
+            val r1 = _rect_union_i32(
+                r0.0, r0.1, r0.2, r0.3,
+                layout.window_close_rect.x.value, layout.window_close_rect.y.value, layout.window_close_rect.width.value, layout.window_close_rect.height.value
+            )
+            (true, r1.0, r1.1, r1.2, r1.3)
+        case BrowserChromeTargetKind.WindowCloseButton:
+            val r0 = _rect_union_i32(
+                layout.window_min_rect.x.value, layout.window_min_rect.y.value, layout.window_min_rect.width.value, layout.window_min_rect.height.value,
+                layout.window_max_rect.x.value, layout.window_max_rect.y.value, layout.window_max_rect.width.value, layout.window_max_rect.height.value
+            )
+            val r1 = _rect_union_i32(
+                r0.0, r0.1, r0.2, r0.3,
+                layout.window_close_rect.x.value, layout.window_close_rect.y.value, layout.window_close_rect.width.value, layout.window_close_rect.height.value
+            )
+            (true, r1.0, r1.1, r1.2, r1.3)
+        case BrowserChromeTargetKind.TabItem:
+            if tab_idx >= 0 and tab_idx < layout.tab_rects.len().to_i32():
+                val tr = layout.tab_rects[tab_idx]
+                (true, tr.x.value, tr.y.value, tr.width.value, tr.height.value)
+            else:
+                (true, 0, 0, 0, 0)
+        case _:
+            (false, 0, 0, 0, 0)
+
+fn _partial_chrome_dirty_rect(
+    layout: BrowserChromeLayout,
+    hover_dirty: bool,
+    prev_hovered: BrowserChromeTargetKind,
+    prev_tab: i32,
+    hovered: BrowserChromeTargetKind,
+    hovered_tab: i32,
+    address_dirty: bool,
+    find_dirty: bool,
+    w: i32,
+    max_h: i32
+) -> (bool, i32, i32, i32, i32):
+    var ux: i32 = 0
+    var uy: i32 = 0
+    var uw: i32 = 0
+    var uh: i32 = 0
+    if hover_dirty:
+        val pr = _hover_target_patch_rect(layout, prev_hovered, prev_tab)
+        if not pr.0:
+            return (false, 0, 0, 0, 0)
+        val u0 = _rect_union_i32(ux, uy, uw, uh, pr.1, pr.2, pr.3, pr.4)
+        ux = u0.0
+        uy = u0.1
+        uw = u0.2
+        uh = u0.3
+        val cr = _hover_target_patch_rect(layout, hovered, hovered_tab)
+        if not cr.0:
+            return (false, 0, 0, 0, 0)
+        val u1 = _rect_union_i32(ux, uy, uw, uh, cr.1, cr.2, cr.3, cr.4)
+        ux = u1.0
+        uy = u1.1
+        uw = u1.2
+        uh = u1.3
+    if address_dirty:
+        val b = layout.security_badge_rect
+        val a = layout.address_rect
+        val ba = _rect_union_i32(
+            b.x.value, b.y.value, b.width.value, b.height.value,
+            a.x.value, a.y.value, a.width.value, a.height.value
+        )
+        val u2 = _rect_union_i32(ux, uy, uw, uh, ba.0, ba.1, ba.2, ba.3)
+        ux = u2.0
+        uy = u2.1
+        uw = u2.2
+        uh = u2.3
+    if find_dirty:
+        val fb = layout.find_bar_rect
+        if fb.width.value > 0 and fb.height.value > 0:
+            val fi = layout.find_input_rect
+            val fc = layout.find_close_rect
+            val fx = if fi.width.value > 0: fi.x.value else: fb.x.value
+            val fx1 = if fc.width.value > 0: fc.x.value + fc.width.value else: fb.x.value + fb.width.value
+            val fw = if fx1 > fx: fx1 - fx else: fb.width.value
+            val u3 = _rect_union_i32(ux, uy, uw, uh, fx, fb.y.value, fw, fb.height.value)
+            ux = u3.0
+            uy = u3.1
+            uw = u3.2
+            uh = u3.3
+    if uw <= 0 or uh <= 0:
+        return (true, 0, 0, 0, 0)
+    var x0 = ux - 2
+    var y0 = uy - 2
+    var x1 = ux + uw + 2
+    var y1 = uy + uh + 2
+    if x0 < 0: x0 = 0
+    if y0 < 0: y0 = 0
+    if x1 > w: x1 = w
+    if y1 > max_h: y1 = max_h
+    if x1 <= x0 or y1 <= y0:
+        return (false, 0, 0, 0, 0)
+    (true, x0, y0, x1 - x0, y1 - y0)
+
+fn _splice_patch_into_frame(
+    mut frame_buf: [u32],
+    frame_w: i32,
+    frame_h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    patch: [u32]
+) -> [u32]:
+    if rw <= 0 or rh <= 0 or rx < 0 or ry < 0 or rx + rw > frame_w or ry + rh > frame_h:
+        return frame_buf
+    if patch.len() != (rw.to_i64() * rh.to_i64()) or frame_buf.len() != (frame_w.to_i64() * frame_h.to_i64()):
+        return frame_buf
+    val fw64 = frame_w.to_i64()
+    val rw64 = rw.to_i64()
+    val rx64 = rx.to_i64()
+    var row: i32 = 0
+    while row < rh:
+        val dst_off = (ry + row).to_i64() * fw64 + rx64
+        val src_off = row.to_i64() * rw64
+        frame_buf.write_span(patch, dst_off, src_off, rw64)
+        row = row + 1
+    frame_buf
+
+fn _blit_strip_slice_into_frame(
+    mut frame_buf: [u32],
+    frame_w: i32,
+    frame_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    view_w: i32,
+    view_h: i32,
+    strip: [u32],
+    strip_h: i32,
+    strip_y_off: i32
+) -> [u32]:
+    if view_w <= 0 or view_h <= 0 or dst_x < 0 or dst_y < 0 or dst_x + view_w > frame_w or dst_y + view_h > frame_h:
+        return frame_buf
+    if strip_y_off < 0 or strip_y_off + view_h > strip_h:
+        return frame_buf
+    if strip.len() != (view_w.to_i64() * strip_h.to_i64()) or frame_buf.len() != (frame_w.to_i64() * frame_h.to_i64()):
+        return frame_buf
+    val vw64 = view_w.to_i64()
+    if dst_x == 0 and view_w == frame_w:
+        frame_buf.write_span(
+            strip,
+            dst_y.to_i64() * frame_w.to_i64(),
+            strip_y_off.to_i64() * vw64,
+            vw64 * view_h.to_i64()
+        )
+        return frame_buf
+    val fw64 = frame_w.to_i64()
+    val dx64 = dst_x.to_i64()
+    var row: i32 = 0
+    while row < view_h:
+        val dst_off = (dst_y + row).to_i64() * fw64 + dx64
+        val src_off = (strip_y_off + row).to_i64() * vw64
+        frame_buf.write_span(strip, dst_off, src_off, vw64)
+        row = row + 1
+    frame_buf
+
+fn _slice_viewport_from_strip(strip: [u32], view_w: i32, view_h: i32, strip_h: i32, strip_y_off: i32) -> [u32]:
+    if view_w <= 0 or view_h <= 0 or strip_y_off < 0 or strip_y_off + view_h > strip_h:
+        return []
+    val need = view_w.to_i64() * view_h.to_i64()
+    if strip.len() != (view_w.to_i64() * strip_h.to_i64()):
+        return []
+    var out: [u32] = [0u32; need.to_i32()]
+    out.write_span(strip, 0, strip_y_off.to_i64() * view_w.to_i64(), need)
+    out
+
 pub class BrowserShellCompositor:
     eng: Engine2D
     fonts: StudioMultiScriptFonts
@@ -924,12 +1235,27 @@ pub class BrowserShellCompositor:
     backend_preference: BrowserBackendPreference
     chrome_dirty: BrowserFlag
     address_dirty: BrowserFlag
+    find_dirty: BrowserFlag
     hover_dirty: BrowserFlag
+    scroll_dirty: BrowserFlag
     prev_hovered: BrowserChromeTargetKind
     prev_hovered_tab: BrowserTabIndex
     page_dirty: BrowserFlag
     last_layout: BrowserChromeLayout
     last_page_pixels: [u32]
+    cached_frame_pixels: [u32]
+    cached_strip_pixels: [u32]
+    cached_strip_origin_y: i32
+    cached_strip_width: i32
+    cached_strip_height: i32
+    last_dirty_x: i32
+    last_dirty_y: i32
+    last_dirty_w: i32
+    last_dirty_h: i32
+    last_frame_is_partial: BrowserFlag
+    chrome_patch_eng: Engine2D?
+    chrome_patch_w: i32
+    chrome_patch_h: i32
     last_backend_label: text
     last_backend_reason: text
     theme_id: text
@@ -958,12 +1284,27 @@ impl BrowserShellCompositor:
             backend_preference: pref,
             chrome_dirty: BrowserFlag.On,
             address_dirty: BrowserFlag.Off,
+            find_dirty: BrowserFlag.Off,
             hover_dirty: BrowserFlag.Off,
+            scroll_dirty: BrowserFlag.Off,
             prev_hovered: BrowserChromeTargetKind.None,
             prev_hovered_tab: BrowserTabIndex(value: -1),
             page_dirty: BrowserFlag.On,
             last_layout: empty_layout,
             last_page_pixels: [],
+            cached_frame_pixels: [],
+            cached_strip_pixels: [],
+            cached_strip_origin_y: 0,
+            cached_strip_width: 0,
+            cached_strip_height: 0,
+            last_dirty_x: 0,
+            last_dirty_y: 0,
+            last_dirty_w: 0,
+            last_dirty_h: 0,
+            last_frame_is_partial: BrowserFlag.Off,
+            chrome_patch_eng: None,
+            chrome_patch_w: 0,
+            chrome_patch_h: 0,
             last_backend_label: "cpu",
             last_backend_reason: "",
             theme_id: default_profile.theme_id,
@@ -991,8 +1332,18 @@ impl BrowserShellCompositor:
         self.reduced_motion = reduced_motion
         self.chrome_palette = profile.chrome_palette
         self.initialized = BrowserFlag.Off
+        self.cached_frame_pixels = []
+        self._clear_strip_cache()
+        self.last_frame_is_partial = BrowserFlag.Off
+        if val Some(pe_ro) = self.chrome_patch_eng:
+            var pe = pe_ro
+            pe.shutdown()
+            self.chrome_patch_eng = None
+        self.chrome_patch_w = 0
+        self.chrome_patch_h = 0
         self.chrome_dirty = BrowserFlag.On
         self.address_dirty = BrowserFlag.Off
+        self.find_dirty = BrowserFlag.Off
         self.hover_dirty = BrowserFlag.Off
         self.page_dirty = BrowserFlag.On
         self.layout_seq = _bump_rev(self.layout_seq)
@@ -1003,20 +1354,54 @@ impl BrowserShellCompositor:
         if extent.width.value != self.surface_extent.width.value or extent.height.value != self.surface_extent.height.value:
             self.surface_extent = extent
             self.initialized = BrowserFlag.Off
+            self.cached_frame_pixels = []
+            self._clear_strip_cache()
+            self.last_frame_is_partial = BrowserFlag.Off
+            if val Some(pe_ro) = self.chrome_patch_eng:
+                var pe = pe_ro
+                pe.shutdown()
+                self.chrome_patch_eng = None
+            self.chrome_patch_w = 0
+            self.chrome_patch_h = 0
             self.chrome_dirty = BrowserFlag.On
             self.address_dirty = BrowserFlag.Off
+            self.find_dirty = BrowserFlag.Off
             self.hover_dirty = BrowserFlag.Off
             self.page_dirty = BrowserFlag.On
             self.layout_seq = _bump_rev(self.layout_seq)
 
+    me _clear_strip_cache():
+        self.cached_strip_pixels = []
+        self.cached_strip_origin_y = 0
+        self.cached_strip_width = 0
+        self.cached_strip_height = 0
+        self.scroll_dirty = BrowserFlag.Off
+
+    fn can_scroll_within_strip(next_scroll_y: i32, cr_w: i32, cr_h: i32) -> bool:
+        if cr_w <= 0 or cr_h <= 0 or self.page_dirty == BrowserFlag.On:
+            return false
+        if self.cached_strip_width != cr_w or self.cached_strip_height < cr_h:
+            return false
+        if self.cached_strip_pixels.len() != (cr_w.to_i64() * self.cached_strip_height.to_i64()):
+            return false
+        next_scroll_y >= self.cached_strip_origin_y and (next_scroll_y + cr_h) <= (self.cached_strip_origin_y + self.cached_strip_height)
+
+    me mark_scroll_dirty():
+        self.scroll_dirty = BrowserFlag.On
+
     me mark_chrome_dirty():
         self.chrome_dirty = BrowserFlag.On
         self.address_dirty = BrowserFlag.Off
+        self.find_dirty = BrowserFlag.Off
         self.hover_dirty = BrowserFlag.Off
 
     me mark_address_dirty():
         if self.chrome_dirty == BrowserFlag.Off:
             self.address_dirty = BrowserFlag.On
+
+    me mark_find_dirty():
+        if self.chrome_dirty == BrowserFlag.Off:
+            self.find_dirty = BrowserFlag.On
 
     me mark_hover_dirty(prev_target: BrowserChromeTargetKind, prev_tab: BrowserTabIndex):
         if self.chrome_dirty == BrowserFlag.Off:
@@ -1029,7 +1414,10 @@ impl BrowserShellCompositor:
         self.page_dirty = BrowserFlag.On
         self.chrome_dirty = BrowserFlag.On
         self.address_dirty = BrowserFlag.Off
+        self.find_dirty = BrowserFlag.Off
         self.hover_dirty = BrowserFlag.Off
+        self._clear_strip_cache()
+        self.last_frame_is_partial = BrowserFlag.Off
         self.doc_seq = _bump_rev(self.doc_seq)
 
     me composite_frame(
@@ -1091,32 +1479,247 @@ impl BrowserShellCompositor:
 
         self.last_layout = layout
         val cr = layout.content_rect
+        val is_liquid = self.theme_id.starts_with("liquid") or self.theme_id.starts_with("fluid") or self.theme_id.starts_with("aetheric")
+        val is_light = self.theme_id.ends_with("_light")
+        val badge_text = if self.eng_backend_label == "vulkan": "Vulkan • Studio" elif self.eng_backend_label == "directx": "DirectX • Studio" else: "CPU • Studio"
+        val partial_only = (
+            self.page_dirty == BrowserFlag.Off and
+            self.chrome_dirty == BrowserFlag.Off and
+            (self.address_dirty == BrowserFlag.On or self.find_dirty == BrowserFlag.On or self.hover_dirty == BrowserFlag.On or self.scroll_dirty == BrowserFlag.On) and
+            self.cached_frame_pixels.len() == (w * h).to_i64()
+        )
+        if partial_only:
+            var ux: i32 = 0
+            var uy: i32 = 0
+            var uw: i32 = 0
+            var uh: i32 = 0
+            var scroll_ok = true
+            if self.scroll_dirty == BrowserFlag.On:
+                if self.can_scroll_within_strip(scroll_y.value, cr.width.value, cr.height.value):
+                    val strip_off_y = scroll_y.value - self.cached_strip_origin_y
+                    var fb_sc = self.cached_frame_pixels
+                    self.cached_frame_pixels = []
+                    self.cached_frame_pixels = _blit_strip_slice_into_frame(
+                        fb_sc, w, h, cr.x.value, cr.y.value, cr.width.value, cr.height.value,
+                        self.cached_strip_pixels, self.cached_strip_height, strip_off_y
+                    )
+                    self.scroll_dirty = BrowserFlag.Off
+                    ux = cr.x.value
+                    uy = cr.y.value
+                    uw = cr.width.value
+                    uh = cr.height.value
+                else:
+                    scroll_ok = false
+                    self.page_dirty = BrowserFlag.On
+            if scroll_ok and (self.hover_dirty == BrowserFlag.On or self.address_dirty == BrowserFlag.On or self.find_dirty == BrowserFlag.On):
+                val top_h = if cr.y.value > 0: cr.y.value else: h
+                val drect = _partial_chrome_dirty_rect(
+                    layout, self.hover_dirty == BrowserFlag.On,
+                    self.prev_hovered, self.prev_hovered_tab.value,
+                    hovered, hovered_tab.value,
+                    self.address_dirty == BrowserFlag.On,
+                    self.find_dirty == BrowserFlag.On,
+                    w, top_h
+                )
+                if drect.0:
+                    val rx = drect.1
+                    val ry = drect.2
+                    val rw = drect.3
+                    val rh = drect.4
+                    if rw > 0 and rh > 0:
+                        var patch_pixels: [u32] = []
+                        if self.eng_backend_label != "vulkan" and self.eng_backend_label != "directx":
+                            var paint_ok = true
+                            if self.hover_dirty == BrowserFlag.On:
+                                val ok_prev = _paint_hover_target_onto_engine2d(
+                                    self.eng, self.fonts, is_liquid, is_light, layout, controller, tabs_find,
+                                    self.prev_hovered, self.prev_hovered_tab.value, false, self.chrome_palette
+                                )
+                                val ok_cur = _paint_hover_target_onto_engine2d(
+                                    self.eng, self.fonts, is_liquid, is_light, layout, controller, tabs_find,
+                                    hovered, hovered_tab.value, true, self.chrome_palette
+                                )
+                                if not ok_prev or not ok_cur:
+                                    paint_ok = false
+                            if paint_ok and self.address_dirty == BrowserFlag.On:
+                                _paint_address_field_onto_engine2d(
+                                    self.eng, self.fonts, is_liquid, layout, controller, self.chrome_palette
+                                )
+                            if paint_ok and self.find_dirty == BrowserFlag.On:
+                                _paint_find_bar_onto_engine2d(
+                                    self.eng, self.fonts, is_liquid, layout, tabs_find, self.chrome_palette
+                                )
+                            if paint_ok:
+                                patch_pixels = self.eng.read_pixels_rect(rx, ry, rw, rh)
+                        else:
+                            if self.chrome_patch_eng.is_none() or self.chrome_patch_w != w or self.chrome_patch_h != top_h:
+                                if val Some(old_pe_ro) = self.chrome_patch_eng:
+                                    var old_pe = old_pe_ro
+                                    old_pe.shutdown()
+                                self.chrome_patch_eng = Some(Engine2D.create_with_backend(w, top_h, "software"))
+                                self.chrome_patch_w = w
+                                self.chrome_patch_h = top_h
+                            if val Some(pe_ro) = self.chrome_patch_eng:
+                                var pe = pe_ro
+                                pe.set_clip(rx, ry, rw, rh)
+                                val tab_bar = layout.tab_bar_rect
+                                if tab_bar.width.value > 0 and tab_bar.height.value > 0 and ry < tab_bar.y.value + tab_bar.height.value:
+                                    studio_draw_chrome_surface(
+                                        pe, tab_bar.x.value.to_i64(), tab_bar.y.value.to_i64(),
+                                        tab_bar.width.value.to_i64(), tab_bar.height.value.to_i64(),
+                                        is_liquid, is_light, self.chrome_palette.bookmark_bar_bg.value,
+                                        self.chrome_palette.chrome_bg.value, self.chrome_palette.border.value
+                                    )
+                                val tb = layout.toolbar_rect
+                                if tb.width.value > 0 and tb.height.value > 0 and ry + rh > tb.y.value and ry < tb.y.value + tb.height.value:
+                                    val chrome_top = if is_light: self.chrome_palette.bookmark_pill_bg.value else: self.chrome_palette.btn_bg.value
+                                    studio_draw_chrome_surface(
+                                        pe, tb.x.value.to_i64(), tb.y.value.to_i64(),
+                                        tb.width.value.to_i64(), tb.height.value.to_i64(),
+                                        is_liquid, is_light, chrome_top,
+                                        self.chrome_palette.chrome_bg.value, self.chrome_palette.border.value
+                                    )
+                                var paint_ok = true
+                                if self.hover_dirty == BrowserFlag.On:
+                                    val ok_prev = _paint_hover_target_onto_engine2d(
+                                        pe, self.fonts, is_liquid, is_light, layout, controller, tabs_find,
+                                        self.prev_hovered, self.prev_hovered_tab.value, false, self.chrome_palette
+                                    )
+                                    val ok_cur = _paint_hover_target_onto_engine2d(
+                                        pe, self.fonts, is_liquid, is_light, layout, controller, tabs_find,
+                                        hovered, hovered_tab.value, true, self.chrome_palette
+                                    )
+                                    if not ok_prev or not ok_cur:
+                                        paint_ok = false
+                                if paint_ok and self.address_dirty == BrowserFlag.On:
+                                    _paint_address_field_onto_engine2d(
+                                        pe, self.fonts, is_liquid, layout, controller, self.chrome_palette
+                                    )
+                                if paint_ok and self.find_dirty == BrowserFlag.On:
+                                    _paint_find_bar_onto_engine2d(
+                                        pe, self.fonts, is_liquid, layout, tabs_find, self.chrome_palette
+                                    )
+                                pe.clear_clip()
+                                if paint_ok:
+                                    patch_pixels = pe.read_pixels_rect(rx, ry, rw, rh)
+                                self.chrome_patch_eng = Some(pe)
+                        if patch_pixels.len() == (rw.to_i64() * rh.to_i64()):
+                            var fb = self.cached_frame_pixels
+                            self.cached_frame_pixels = []
+                            self.cached_frame_pixels = _splice_patch_into_frame(fb, w, h, rx, ry, rw, rh, patch_pixels)
+                            val ur = _rect_union_i32(ux, uy, uw, uh, rx, ry, rw, rh)
+                            ux = ur.0
+                            uy = ur.1
+                            uw = ur.2
+                            uh = ur.3
+                            self.hover_dirty = BrowserFlag.Off
+                            self.address_dirty = BrowserFlag.Off
+                            self.find_dirty = BrowserFlag.Off
+                        else:
+                            scroll_ok = false
+                    else:
+                        self.hover_dirty = BrowserFlag.Off
+                        self.address_dirty = BrowserFlag.Off
+                        self.find_dirty = BrowserFlag.Off
+                else:
+                    scroll_ok = false
+            if scroll_ok:
+                self.hover_dirty = BrowserFlag.Off
+                self.address_dirty = BrowserFlag.Off
+                self.find_dirty = BrowserFlag.Off
+                self.scroll_dirty = BrowserFlag.Off
+                self.last_dirty_x = ux
+                self.last_dirty_y = uy
+                self.last_dirty_w = uw
+                self.last_dirty_h = uh
+                self.last_frame_is_partial = if uw > 0 and uh > 0: BrowserFlag.On else: BrowserFlag.Off
+                self.gpu_sub_seq = _bump_rev(self.gpu_sub_seq)
+                self.last_frame_binding = BrowserFrameBindingTuple(
+                    navigation_id: self.nav_seq,
+                    document_revision: self.doc_seq,
+                    layout_epoch: self.layout_seq,
+                    input_sequence: self.input_seq,
+                    gpu_submission_id: self.gpu_sub_seq,
+                    paint_tier: self.last_frame_binding.paint_tier,
+                    execution_mode: "compiled"
+                )
+                return BrowserRenderFrameBuffer(
+                    width: self.surface_extent.width,
+                    height: self.surface_extent.height,
+                    pixels: self.cached_frame_pixels,
+                    backend: self.last_backend_label,
+                    reason: self.last_backend_reason
+                )
+            if self.hover_dirty == BrowserFlag.On or self.address_dirty == BrowserFlag.On or self.find_dirty == BrowserFlag.On:
+                self.chrome_dirty = BrowserFlag.On
+
         var content_backend_used = "cpu"
         if cr.width.value > 0 and cr.height.value > 0:
             if self.page_dirty == BrowserFlag.On:
                 val _theme_sync = apply_browser_gui_theme_to_engine_and_wm_v1(
                     self.theme_id, self.reduced_motion, BrowserFlag.Off
                 )
-                val content_extent = BrowserViewportExtent(width: cr.width, height: cr.height)
+                var strip_h: i32 = cr.height.value * 3
+                if strip_h > 3200:
+                    strip_h = 3200
+                if strip_h < cr.height.value:
+                    strip_h = cr.height.value
+                var strip_origin_y: i32 = if scroll_y.value <= 0: 0 else: scroll_y.value - cr.height.value
+                if strip_origin_y < 0:
+                    strip_origin_y = 0
+                val strip_extent = BrowserViewportExtent(
+                    width: cr.width,
+                    height: BrowserPixelSize(value: strip_h)
+                )
                 val content_pref = match self.backend_preference:
                     case BrowserBackendPreference.Vulkan: BrowserBackendPreference.Vulkan
                     case BrowserBackendPreference.Auto: BrowserBackendPreference.Vulkan
                     case BrowserBackendPreference.DirectX: BrowserBackendPreference.DirectX
                     case BrowserBackendPreference.Cpu: BrowserBackendPreference.Cpu
-                val content_frame = browser_render_session_document_with_backend(
+                val strip_frame = browser_render_session_document_with_backend(
                     page_html,
-                    content_extent,
-                    scroll_y,
+                    strip_extent,
+                    BrowserScrollOffset(value: strip_origin_y),
                     content_pref
                 )
-                content_backend_used = content_frame.backend
-                if content_frame.pixels.len() == (cr.width.value * cr.height.value).to_i64():
-                    self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, content_frame.pixels)
-                    self.last_page_pixels = content_frame.pixels
+                content_backend_used = strip_frame.backend
+                if strip_frame.pixels.len() == (cr.width.value.to_i64() * strip_h.to_i64()):
+                    self.cached_strip_pixels = strip_frame.pixels
+                    self.cached_strip_origin_y = strip_origin_y
+                    self.cached_strip_width = cr.width.value
+                    self.cached_strip_height = strip_h
+                    val view_px = _slice_viewport_from_strip(
+                        strip_frame.pixels, cr.width.value, cr.height.value,
+                        strip_h, scroll_y.value - strip_origin_y
+                    )
+                    if view_px.len() == (cr.width.value.to_i64() * cr.height.value.to_i64()):
+                        self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, view_px)
+                        self.last_page_pixels = view_px
                 else:
+                    self._clear_strip_cache()
                     self.eng.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.chrome_palette.content_fallback_bg.value)
                 self.page_dirty = BrowserFlag.Off
+                self.scroll_dirty = BrowserFlag.Off
                 self.chrome_dirty = BrowserFlag.On
+            elif self.scroll_dirty == BrowserFlag.On and self.can_scroll_within_strip(scroll_y.value, cr.width.value, cr.height.value):
+                val view_px = _slice_viewport_from_strip(
+                    self.cached_strip_pixels, cr.width.value, cr.height.value,
+                    self.cached_strip_height, scroll_y.value - self.cached_strip_origin_y
+                )
+                if view_px.len() == (cr.width.value.to_i64() * cr.height.value.to_i64()):
+                    self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, view_px)
+                    self.last_page_pixels = view_px
+                self.scroll_dirty = BrowserFlag.Off
+                content_backend_used = self.eng_backend_label
+            elif self.can_scroll_within_strip(scroll_y.value, cr.width.value, cr.height.value) and self.eng_backend_label == "vulkan":
+                val view_px = _slice_viewport_from_strip(
+                    self.cached_strip_pixels, cr.width.value, cr.height.value,
+                    self.cached_strip_height, scroll_y.value - self.cached_strip_origin_y
+                )
+                if view_px.len() == (cr.width.value.to_i64() * cr.height.value.to_i64()):
+                    self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, view_px)
+                    self.last_page_pixels = view_px
+                content_backend_used = self.eng_backend_label
             elif self.last_page_pixels.len() == (cr.width.value * cr.height.value).to_i64():
                 if self.eng_backend_label == "vulkan":
                     self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.last_page_pixels)
@@ -1124,9 +1727,6 @@ impl BrowserShellCompositor:
             else:
                 self.eng.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.chrome_palette.content_fallback_bg.value)
 
-        val is_liquid = self.theme_id.starts_with("liquid") or self.theme_id.starts_with("fluid") or self.theme_id.starts_with("aetheric")
-        val is_light = self.theme_id.ends_with("_light")
-        val badge_text = if self.eng_backend_label == "vulkan": "Vulkan • Studio" elif self.eng_backend_label == "directx": "DirectX • Studio" else: "CPU • Studio"
         if self.chrome_dirty == BrowserFlag.On or self.eng_backend_label == "vulkan":
             _paint_chrome_onto_engine2d(
                 self.eng, self.fonts, is_liquid, is_light,
@@ -1135,6 +1735,7 @@ impl BrowserShellCompositor:
             )
             self.chrome_dirty = BrowserFlag.Off
             self.address_dirty = BrowserFlag.Off
+            self.find_dirty = BrowserFlag.Off
             self.hover_dirty = BrowserFlag.Off
         else:
             if self.hover_dirty == BrowserFlag.On:
@@ -1153,12 +1754,18 @@ impl BrowserShellCompositor:
                         self.chrome_palette, badge_text
                     )
                     self.address_dirty = BrowserFlag.Off
+                    self.find_dirty = BrowserFlag.Off
                 self.hover_dirty = BrowserFlag.Off
             if self.address_dirty == BrowserFlag.On:
                 _paint_address_field_onto_engine2d(
                     self.eng, self.fonts, is_liquid, layout, controller, self.chrome_palette
                 )
                 self.address_dirty = BrowserFlag.Off
+            if self.find_dirty == BrowserFlag.On:
+                _paint_find_bar_onto_engine2d(
+                    self.eng, self.fonts, is_liquid, layout, tabs_find, self.chrome_palette
+                )
+                self.find_dirty = BrowserFlag.Off
 
         var out_pixels: [u32] = []
         var out_backend = "cpu"
@@ -1195,6 +1802,15 @@ impl BrowserShellCompositor:
 
         self.last_backend_label = out_backend
         self.last_backend_reason = out_reason
+        self.last_dirty_x = 0
+        self.last_dirty_y = 0
+        self.last_dirty_w = w
+        self.last_dirty_h = h
+        self.last_frame_is_partial = BrowserFlag.Off
+        if out_pixels.len() == (w * h).to_i64():
+            self.cached_frame_pixels = out_pixels
+        else:
+            self.cached_frame_pixels = []
         self.last_frame_binding = BrowserFrameBindingTuple(
             navigation_id: self.nav_seq,
             document_revision: self.doc_seq,
@@ -1235,6 +1851,51 @@ fn _is_printable_text(s: text) -> BrowserFlag:
         i = i + 1
     BrowserFlag.On
 
+fn _shell_hex_nibble(n: i64) -> text:
+    match n:
+        case 0: "0"
+        case 1: "1"
+        case 2: "2"
+        case 3: "3"
+        case 4: "4"
+        case 5: "5"
+        case 6: "6"
+        case 7: "7"
+        case 8: "8"
+        case 9: "9"
+        case 10: "A"
+        case 11: "B"
+        case 12: "C"
+        case 13: "D"
+        case 14: "E"
+        case _: "F"
+
+fn _shell_url_form_encode(value: text) -> text:
+    var out = ""
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_unreserved = is_alpha or is_digit or b == 45 or b == 95 or b == 46 or b == 126
+        if is_unreserved:
+            out = out + value.slice(i, i + 1)
+        elif b == 32:
+            out = out + "+"
+        else:
+            val hi = (b / 16) % 16
+            val lo = b % 16
+            out = out + "%" + _shell_hex_nibble(hi) + _shell_hex_nibble(lo)
+        i = i + 1
+    out
+
+fn _shell_strip_fragment(url: text) -> text:
+    val hash_idx = url.index_of("#") ?? -1
+    if hash_idx >= 0:
+        return url.slice(0, hash_idx)
+    url
+
 pub class BrowserShellSession:
     controller: BrowserNavigationController
     compositor: BrowserShellCompositor
@@ -1247,8 +1908,18 @@ pub class BrowserShellSession:
     hovered_tab_index: BrowserTabIndex
     active_modifiers: BrowserModifiers
     should_close: BrowserFlag
+    pending_window_action: text
     page_html: text
     ui_access_port: BrowserPortNumber
+    last_tabbar_click_us: i64
+    last_tabbar_click_x: i32
+    last_tabbar_click_y: i32
+    cached_page_doc_gen: i64
+    cached_page_ui_rev: i64
+    cached_page_style_rev: i64
+    loaded_doc_gen: i64
+    loaded_ui_rev: i64
+    loaded_style_rev: i64
 
 impl BrowserShellSession:
     static fn create_headless(config: BrowserShellConfig, extent: BrowserViewportExtent) -> Result<BrowserShellSession, text>:
@@ -1282,8 +1953,18 @@ impl BrowserShellSession:
             hovered_tab_index: BrowserTabIndex(value: -1),
             active_modifiers: BrowserModifiers.none(),
             should_close: BrowserFlag.Off,
+            pending_window_action: "",
             page_html: BROWSER_HOME_HTML,
-            ui_access_port: config.ui_access_port
+            ui_access_port: config.ui_access_port,
+            last_tabbar_click_us: 0,
+            last_tabbar_click_x: 0,
+            last_tabbar_click_y: 0,
+            cached_page_doc_gen: -1,
+            cached_page_ui_rev: -1,
+            cached_page_style_rev: -1,
+            loaded_doc_gen: -1,
+            loaded_ui_rev: -1,
+            loaded_style_rev: -1
         )
         session._refresh_page_html()
         Ok(session)
@@ -1319,8 +2000,18 @@ impl BrowserShellSession:
             hovered_tab_index: BrowserTabIndex(value: -1),
             active_modifiers: BrowserModifiers.none(),
             should_close: BrowserFlag.Off,
+            pending_window_action: "",
             page_html: BROWSER_HOME_HTML,
-            ui_access_port: config.ui_access_port
+            ui_access_port: config.ui_access_port,
+            last_tabbar_click_us: 0,
+            last_tabbar_click_x: 0,
+            last_tabbar_click_y: 0,
+            cached_page_doc_gen: -1,
+            cached_page_ui_rev: -1,
+            cached_page_style_rev: -1,
+            loaded_doc_gen: -1,
+            loaded_ui_rev: -1,
+            loaded_style_rev: -1
         )
         session._refresh_page_html()
         Ok(session)
@@ -1472,25 +2163,54 @@ impl BrowserShellSession:
             self.page_html = browser_error_page_html(
                 self.controller.current_display_address(), self.controller.last_error
             )
+            self.cached_page_doc_gen = -1
             self.max_scroll_y = BrowserScrollOffset(value: 0)
             self.scroll_y = BrowserScrollOffset(value: 0)
+            simple_web_layout_engine2d_active_overlay_set(browser_text_input_overlay_empty())
             self.tabs_find.sync_active_tab(
                 self.controller.current_display_address(),
                 self.controller.session.current_title,
                 self.scroll_y
             )
-            self.tabs_find.recompute_matches(self.page_html)
+            if self.tabs_find.find_bar.visible == BrowserFlag.On:
+                self.tabs_find.recompute_matches(self.page_html)
             return
         # Paint what the live session holds (post-script DOM, loaded external
-        # stylesheets, edited form values), unless scripts/runtime stayed disabled
-        # and source_html can be painted directly without full DOM serialization.
-        self.page_html = if self.controller.session.source_html != "":
-            if self.controller.session.runtime_enabled:
+        # stylesheets, edited form values). Even when scripts are disabled on
+        # large pages, any DOM mutation (e.g. typing in a search input or
+        # textarea) advances ui_access_revision, so we re-serialize live DOM
+        # edits and cache the serialized HTML across pure hover/scroll frames.
+        val doc_gen = self.controller.session.document_generation().value
+        val revs = self.controller.session.render_revisions()
+        if self.loaded_doc_gen != doc_gen:
+            self.loaded_doc_gen = doc_gen
+            self.loaded_ui_rev = revs.document_revision
+            self.loaded_style_rev = revs.style_revision
+            self.cached_page_doc_gen = -1
+        if self.controller.session.source_html == "":
+            self.page_html = BROWSER_HOME_HTML
+            self.cached_page_doc_gen = doc_gen
+            self.cached_page_ui_rev = revs.document_revision
+            self.cached_page_style_rev = revs.style_revision
+        elif (
+            self.cached_page_doc_gen != doc_gen or
+            self.cached_page_ui_rev != revs.document_revision or
+            self.cached_page_style_rev != revs.style_revision or
+            self.page_html == ""
+        ):
+            val dom_mutated = (
+                self.controller.session.runtime_enabled or
+                revs.document_revision != self.loaded_ui_rev or
+                revs.style_revision != self.loaded_style_rev
+            )
+            self.page_html = if dom_mutated:
                 self.controller.session.render_html_document()
             else:
                 self.controller.session.source_html
-        else:
-            BROWSER_HOME_HTML
+            self.cached_page_doc_gen = doc_gen
+            self.cached_page_ui_rev = revs.document_revision
+            self.cached_page_style_rev = revs.style_revision
+        self._sync_active_text_overlay()
         val layout = if self.compositor.initialized == BrowserFlag.On:
             self.compositor.last_layout
         else:
@@ -1512,7 +2232,8 @@ impl BrowserShellSession:
             self.controller.session.current_title,
             self.scroll_y
         )
-        self.tabs_find.recompute_matches(self.page_html)
+        if self.tabs_find.find_bar.visible == BrowserFlag.On:
+            self.tabs_find.recompute_matches(self.page_html)
 
     fn current_chrome_layout() -> BrowserChromeLayout:
         browser_compute_studio_chrome_layout(
@@ -1539,7 +2260,11 @@ impl BrowserShellSession:
             self.scroll_y
         )
         if next != prev:
-            self.compositor.mark_page_dirty()
+            val cr = self.compositor.last_layout.content_rect
+            if self.compositor.can_scroll_within_strip(next, cr.width.value, cr.height.value):
+                self.compositor.mark_scroll_dirty()
+            else:
+                self.compositor.mark_page_dirty()
             return BrowserFlag.On
         BrowserFlag.Off
 
@@ -1561,10 +2286,12 @@ impl BrowserShellSession:
                 self.should_close = BrowserFlag.On
                 BrowserFlag.Off
             case BrowserChromeTargetKind.WindowMinimizeButton:
+                self.pending_window_action = "minimize"
                 self.controller.status_message = "Window minimize"
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.WindowMaximizeButton:
+                self.pending_window_action = "toggle_maximize"
                 self.controller.status_message = "Window restore"
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
@@ -1695,11 +2422,11 @@ impl BrowserShellSession:
                 BrowserFlag.On
             case BrowserChromeTargetKind.FindPrevButton:
                 val _ = self.tabs_find.step_match(BrowserFlag.Off)
-                self.compositor.mark_chrome_dirty()
+                self.compositor.mark_find_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.FindNextButton:
                 val _ = self.tabs_find.step_match(BrowserFlag.On)
-                self.compositor.mark_chrome_dirty()
+                self.compositor.mark_find_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.FindCloseButton:
                 self.tabs_find.close_find_bar()
@@ -1740,6 +2467,8 @@ impl BrowserShellSession:
                             self.controller.session.current_url, dom_hit.href
                         )
                         if target_url != "":
+                            self.controller.session.clear_dom_focus()
+                            simple_web_layout_engine2d_active_overlay_set(browser_text_input_overlay_empty())
                             val out = self.controller.navigate_to(target_url)
                             if out.rendered == BrowserFlag.On:
                                 self.scroll_y = BrowserScrollOffset(value: 0)
@@ -1768,7 +2497,126 @@ impl BrowserShellSession:
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.None:
+                if layout.tab_bar_rect.contains(point) == BrowserFlag.On:
+                    val now_us = time_now_unix_micros()
+                    var dx = point.x.value - self.last_tabbar_click_x
+                    if dx < 0:
+                        dx = -dx
+                    var dy = point.y.value - self.last_tabbar_click_y
+                    if dy < 0:
+                        dy = -dy
+                    val dt = now_us - self.last_tabbar_click_us
+                    if self.last_tabbar_click_us > 0 and dt >= 0 and dt <= 450000 and dx <= 6 and dy <= 6:
+                        self.last_tabbar_click_us = 0
+                        self.pending_window_action = "toggle_maximize"
+                        return BrowserFlag.On
+                    self.last_tabbar_click_us = now_us
+                    self.last_tabbar_click_x = point.x.value
+                    self.last_tabbar_click_y = point.y.value
+                    self.pending_window_action = "drag_window"
                 BrowserFlag.Off
+
+    me _sync_active_text_overlay():
+        if (
+            self.controller.address_focused == BrowserFocusTarget.AddressInput or
+            self.controller.address_focused == BrowserFocusTarget.FindInput
+        ):
+            simple_web_layout_engine2d_active_overlay_set(browser_text_input_overlay_empty())
+            return
+        if val Some(field) = self._focused_page_text_field():
+            val gen = self.controller.session.document_generation()
+            var target_key = match self.controller.session.layout_target_key_for_route(field, gen):
+                Ok(key): key
+                Err(_): ""
+            if target_key == "":
+                if val Some(idx) = self.controller.session.dom_identity_index:
+                    if val Some(node) = be_dom_node_for_route(self.controller.session.current_dom, idx, field):
+                        val eid = be_dom_get_attr(node, "id")
+                        if eid != "":
+                            target_key = "id:" + eid
+            if target_key != "":
+                simple_web_layout_engine2d_active_overlay_set(BrowserTextInputOverlay(
+                    target_key: target_key,
+                    anchor_byte: self.controller.session.text_selection_anchor_byte,
+                    focus_byte: self.controller.session.text_selection_focus_byte,
+                    view_start_byte: 0,
+                    caret_visible: true
+                ))
+                return
+        simple_web_layout_engine2d_active_overlay_set(browser_text_input_overlay_empty())
+
+    me _dom_text_field_byte_len(field: DomNodeRoute) -> i64:
+        if val Some(idx) = self.controller.session.dom_identity_index:
+            if val Some(node) = be_dom_node_for_route(self.controller.session.current_dom, idx, field):
+                if node.tag_name == "textarea":
+                    return be_dom_get_text_content(node).byte_len()
+                return be_dom_get_attr(node, "value").byte_len()
+        0
+
+    me _dom_text_field_is_textarea(field: DomNodeRoute) -> bool:
+        if val Some(idx) = self.controller.session.dom_identity_index:
+            if val Some(node) = be_dom_node_for_route(self.controller.session.current_dom, idx, field):
+                return node.tag_name == "textarea"
+        false
+
+    me _submit_enclosing_form_fallback(field: DomNodeRoute) -> bool:
+        val idx = match self.controller.session.dom_identity_index:
+            Some(v): v
+            None: return false
+        val form_route = match be_dom_form_owner_route(idx, field):
+            Some(r): r
+            None: return false
+        val submit = be_dom_implicit_submit_route_result(
+            self.controller.session.current_dom, idx, form_route
+        )
+        if val Some(submitter) = submit.default_submitter_route:
+            val _ = self.controller.session.dispatch_dom_event_route(submitter, "click", true, true)
+            if self.controller.session.is_loading:
+                return true
+        val form_node = match be_dom_node_for_route(self.controller.session.current_dom, idx, form_route):
+            Some(n): n
+            None: return false
+        val method = be_dom_get_attr(form_node, "method").trim().lower()
+        if method != "" and method != "get":
+            return false
+        val raw_action = be_dom_get_attr(form_node, "action").trim()
+        val base_url = if self.controller.session.document_url != "":
+            self.controller.session.document_url
+        else:
+            self.controller.session.current_url
+        val resolved = if raw_action != "":
+            browser_resolve_relative_url(base_url, raw_action)
+        else:
+            base_url
+        var pairs: [text] = []
+        var stack: [BeDomNode] = [form_node]
+        while stack.len() > 0:
+            val cur_node = stack[stack.len() - 1]
+            stack.pop()
+            if cur_node.tag_name == "input":
+                val name = be_dom_get_attr(cur_node, "name").trim()
+                if name != "":
+                    val itype = be_dom_get_attr(cur_node, "type").trim().lower()
+                    if itype != "button" and itype != "reset" and itype != "file" and itype != "image" and itype != "submit":
+                        if (itype != "checkbox" and itype != "radio") or be_dom_has_attr(cur_node, "checked"):
+                            val value = be_dom_get_attr(cur_node, "value")
+                            pairs.push(_shell_url_form_encode(name) + "=" + _shell_url_form_encode(value))
+            elif cur_node.tag_name == "textarea":
+                val name = be_dom_get_attr(cur_node, "name").trim()
+                if name != "":
+                    val value = be_dom_get_text_content(cur_node)
+                    pairs.push(_shell_url_form_encode(name) + "=" + _shell_url_form_encode(value))
+            var ci: i64 = (cur_node.children.len() as i64) - 1
+            while ci >= 0:
+                stack.push(cur_node.children[ci])
+                ci = ci - 1
+        val query = pairs.join("&")
+        var dest = _shell_strip_fragment(resolved)
+        if query != "":
+            val qidx = dest.index_of("?") ?? -1
+            dest = if qidx >= 0: dest.slice(0, qidx) + "?" + query else: dest + "?" + query
+        val _ = self.controller.navigate_to(dest)
+        true
 
     me _after_page_interaction() -> BrowserFlag:
         """Repaint after the live session's DOM changed; when the interaction
@@ -1785,6 +2633,7 @@ impl BrowserShellSession:
         """Primary click on the page element behind a layout hit key, through
         the live session: focuses a form field, toggles a checkbox, runs the
         element's click handlers and submits its form."""
+        self.controller.address_focused = BrowserFocusTarget.Page
         val generation = self.controller.session.document_generation()
         match self.controller.session.route_for_layout_target_key(target_key, generation):
             Ok(route):
@@ -1800,6 +2649,55 @@ impl BrowserShellSession:
             if self.controller.session.ensure_dom_text_selection_route(route):
                 return Some(route)
         None
+
+    me take_pending_window_action() -> text:
+        val action = self.pending_window_action
+        self.pending_window_action = ""
+        action
+
+    me try_coalesce_dom_text_event(ev: BrowserWindowEvent) -> i32:
+        """Apply a burst DOM text input or editing keydown without per-keystroke
+        DOM serialization; caller must call `flush_deferred_page_interaction()` once."""
+        match ev.kind:
+            case BrowserWindowEventKind.TextInput:
+                val accel = (
+                    self.active_modifiers.has_primary_accel() == BrowserFlag.On or
+                    ev.modifiers.has_primary_accel() == BrowserFlag.On
+                )
+                if not accel and self.controller.address_focused != BrowserFocusTarget.FindInput and self.controller.address_focused != BrowserFocusTarget.AddressInput:
+                    if _is_printable_text(ev.text_ch) == BrowserFlag.On:
+                        if val Some(field) = self._focused_page_text_field():
+                            self.compositor.input_seq = _bump_rev(self.compositor.input_seq)
+                            val _ = self.controller.session.append_dom_text_input_route(field, ev.text_ch)
+                            self._sync_active_text_overlay()
+                            return 1
+                0
+            case BrowserWindowEventKind.KeyDown:
+                val canon = winit_keycode_to_canon(ev.keycode.value)
+                if canon == CANON_SHIFT or canon == CANON_CTRL or canon == CANON_ALT or canon == CANON_META:
+                    return 0
+                val accel = (
+                    self.active_modifiers.has_primary_accel() == BrowserFlag.On or
+                    ev.modifiers.has_primary_accel() == BrowserFlag.On
+                )
+                if not accel and self.controller.address_focused != BrowserFocusTarget.FindInput and self.controller.address_focused != BrowserFocusTarget.AddressInput and canon != CANON_ENTER and canon != CANON_ESCAPE:
+                    if val Some(field) = self._focused_page_text_field():
+                        self.compositor.input_seq = _bump_rev(self.compositor.input_seq)
+                        val shift = (
+                            self.active_modifiers.shift == BrowserModifierFlag.Active or
+                            ev.modifiers.shift == BrowserModifierFlag.Active
+                        )
+                        val _ = self.controller.session.dispatch_dom_keyboard_code_event(
+                            Some(field), canon, true, shift
+                        )
+                        self._sync_active_text_overlay()
+                        return 1
+                0
+            case _:
+                0
+
+    me flush_deferred_page_interaction() -> BrowserFlag:
+        self._after_page_interaction()
 
     me _handle_key_down(ev: BrowserWindowEvent) -> BrowserFlag:
         self._handle_canon_key_down(winit_keycode_to_canon(ev.keycode.value), ev.modifiers)
@@ -1884,7 +2782,7 @@ impl BrowserShellSession:
                 else:
                     BrowserFlag.On
                 val _ = self.tabs_find.step_match(forward)
-                self.compositor.mark_chrome_dirty()
+                self.compositor.mark_find_dirty()
                 return BrowserFlag.On
             if canon == CANON_ESCAPE:
                 self.tabs_find.close_find_bar()
@@ -1893,7 +2791,7 @@ impl BrowserShellSession:
                 return BrowserFlag.On
             if canon == CANON_BACKSPACE:
                 if self.tabs_find.backspace_find_text(self.page_html) == BrowserFlag.On:
-                    self.compositor.mark_chrome_dirty()
+                    self.compositor.mark_find_dirty()
                     return BrowserFlag.On
                 return BrowserFlag.Off
             return BrowserFlag.Off
@@ -1945,8 +2843,19 @@ impl BrowserShellSession:
         # it and Enter submits its form, instead of the page-level shortcuts
         # below (go back, reload, close). Escape leaves the field.
         if val Some(field) = self._focused_page_text_field():
+            val accel = (
+                self.active_modifiers.has_primary_accel() == BrowserFlag.On or
+                ev_modifiers.has_primary_accel() == BrowserFlag.On
+            )
             if canon == CANON_ESCAPE:
                 self.controller.session.clear_dom_focus()
+                simple_web_layout_engine2d_active_overlay_set(browser_text_input_overlay_empty())
+            elif accel and canon == CANON_A:
+                val byte_len = self._dom_text_field_byte_len(field)
+                val _ = self.controller.session.set_dom_text_selection_route(field, 0, byte_len)
+                self._sync_active_text_overlay()
+                self.compositor.mark_page_dirty()
+                return BrowserFlag.On
             else:
                 val shift = (
                     self.active_modifiers.shift == BrowserModifierFlag.Active or
@@ -1955,6 +2864,9 @@ impl BrowserShellSession:
                 val _ = self.controller.session.dispatch_dom_keyboard_code_event(
                     Some(field), canon, true, shift
                 )
+                if canon == CANON_ENTER and not shift and not self.controller.session.is_loading:
+                    if self._dom_text_field_is_textarea(field):
+                        val _ = self._submit_enclosing_form_fallback(field)
             return self._after_page_interaction()
 
         if canon == CANON_ESCAPE:
@@ -2063,7 +2975,7 @@ impl BrowserShellSession:
                 if not accel and self.controller.address_focused == BrowserFocusTarget.FindInput:
                     if _is_printable_text(ev.text_ch) == BrowserFlag.On:
                         if self.tabs_find.type_find_text(ev.text_ch, self.page_html) == BrowserFlag.On:
-                            self.compositor.mark_chrome_dirty()
+                            self.compositor.mark_find_dirty()
                             return BrowserFlag.On
                 elif not accel and self.controller.address_focused == BrowserFocusTarget.AddressInput:
                     if _is_printable_text(ev.text_ch) == BrowserFlag.On:
@@ -2450,17 +3362,19 @@ fn _scale_window_event_to_surface(
     )
     if not is_ptr or surface.width.value <= 0 or surface.height.value <= 0:
         return ev
-    val win_ext = browser_window_drawable_extent(gui, surface)
-    val ww = win_ext.width.value.to_i64()
-    val wh = win_ext.height.value.to_i64()
     val sw = surface.width.value.to_i64()
     val sh = surface.height.value.to_i64()
-    if ww <= 0 or wh <= 0 or (ww == sw and wh == sh):
+    val scaled = browser_window_scale_pointer(gui, ev.x.value.to_f64(), ev.y.value.to_f64(), sw, sh)
+    if scaled.len() < 2:
+        return ev
+    val sx = scaled[0].to_i32()
+    val sy = scaled[1].to_i32()
+    if sx == ev.x.value and sy == ev.y.value:
         return ev
     BrowserWindowEvent(
         kind: ev.kind,
-        x: BrowserCoord(value: (ev.x.value.to_i64() * sw / ww).to_i32()),
-        y: BrowserCoord(value: (ev.y.value.to_i64() * sh / wh).to_i32()),
+        x: BrowserCoord(value: sx),
+        y: BrowserCoord(value: sy),
         width: ev.width,
         height: ev.height,
         wheel_x: ev.wheel_x,
@@ -2485,6 +3399,7 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
         case None:
             return BrowserFlag.Off
         case Some(gui):
+            val _dec = browser_window_set_decorations(gui, false)
             val drawable = browser_window_drawable_extent(gui, req_extent)
             val dw = drawable.width.value.to_i64()
             val dh = drawable.height.value.to_i64()
@@ -2521,6 +3436,8 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                     return BrowserFlag.Off
                 print "browser ui-access: port={config.ui_access_port.value} protocol=ui_access_snapshot_v1"
                 print "[browser] UI access ready on http://{addr}/api/test/ready"
+            val trace_frames = (env_get("SIMPLE_BROWSER_TRACE_FRAMES") ?? "") == "1"
+            var last_logged_nav_seq: i64 = shell.compositor.nav_seq.value
             var needs_render = BrowserFlag.Off
             var pending_resize = BrowserFlag.Off
             var pending_extent = drawable
@@ -2529,9 +3446,11 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                 var polled: i64 = 0
                 var has_pending_move = BrowserFlag.Off
                 var pending_move = BrowserWindowEvent.none()
+                var pending_dom_refresh = BrowserFlag.Off
+                val surf_w = shell.compositor.surface_extent.width.value.to_i64()
+                val surf_h = shell.compositor.surface_extent.height.value.to_i64()
                 while polled < 512:
-                    val raw_ev = browser_window_poll_event(gui)
-                    val ev = _scale_window_event_to_surface(raw_ev, gui, shell.compositor.surface_extent)
+                    val ev = browser_window_poll_event_scaled(gui, surf_w, surf_h)
                     match ev.kind:
                         case BrowserWindowEventKind.None:
                             break
@@ -2539,6 +3458,10 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                             pending_move = ev
                             has_pending_move = BrowserFlag.On
                         case BrowserWindowEventKind.Resized:
+                            if pending_dom_refresh == BrowserFlag.On:
+                                if shell.flush_deferred_page_interaction() == BrowserFlag.On:
+                                    needs_render = BrowserFlag.On
+                                pending_dom_refresh = BrowserFlag.Off
                             if has_pending_move == BrowserFlag.On:
                                 if shell.apply_window_event(pending_move) == BrowserFlag.On:
                                     needs_render = BrowserFlag.On
@@ -2547,31 +3470,106 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                                 pending_extent = BrowserViewportExtent(width: ev.width, height: ev.height)
                                 pending_resize = BrowserFlag.On
                                 last_resize_us = time_now_unix_micros()
+                        case BrowserWindowEventKind.MouseDown:
+                            if pending_dom_refresh == BrowserFlag.On:
+                                if shell.flush_deferred_page_interaction() == BrowserFlag.On:
+                                    needs_render = BrowserFlag.On
+                                pending_dom_refresh = BrowserFlag.Off
+                            if has_pending_move == BrowserFlag.On:
+                                if shell.apply_window_event(pending_move) == BrowserFlag.On:
+                                    needs_render = BrowserFlag.On
+                                has_pending_move = BrowserFlag.Off
+                            var resize_started = false
+                            if ev.button.value == 0 and not browser_window_is_maximized(gui):
+                                val pre_layout = if shell.compositor.initialized == BrowserFlag.On and shell.compositor.last_layout.toolbar_rect.width.value > 0:
+                                    shell.compositor.last_layout
+                                else:
+                                    shell.current_chrome_layout()
+                                val pre_hit = browser_chrome_hit_test(
+                                    pre_layout, BrowserPoint(x: ev.x, y: ev.y)
+                                )
+                                val skip_edge_resize = match pre_hit.kind:
+                                    case BrowserChromeTargetKind.None: false
+                                    case BrowserChromeTargetKind.ContentViewport: false
+                                    case _: true
+                                if not skip_edge_resize:
+                                    val rdir = browser_window_hit_test_resize_edge(
+                                        gui, ev.x.value.to_i64(), ev.y.value.to_i64(),
+                                        surf_w, surf_h, 8
+                                    )
+                                    if rdir > 0:
+                                        val _ = browser_window_drag_resize(gui, rdir)
+                                        resize_started = true
+                            if not resize_started:
+                                if shell.apply_window_event(ev) == BrowserFlag.On:
+                                    needs_render = BrowserFlag.On
+                                val win_act = shell.take_pending_window_action()
+                                if win_act == "drag_window":
+                                    val _ = browser_window_drag(gui)
+                                elif win_act == "minimize":
+                                    val _ = browser_window_set_minimized(gui, true)
+                                elif win_act == "toggle_maximize":
+                                    val next_max = not browser_window_is_maximized(gui)
+                                    val _ = browser_window_set_maximized(gui, next_max)
+                                    shell.controller.status_message = if next_max: "Window maximize" else: "Window restore"
+                                    shell.compositor.mark_chrome_dirty()
+                                    needs_render = BrowserFlag.On
                         case _:
                             if has_pending_move == BrowserFlag.On:
                                 if shell.apply_window_event(pending_move) == BrowserFlag.On:
                                     needs_render = BrowserFlag.On
                                 has_pending_move = BrowserFlag.Off
-                            if shell.apply_window_event(ev) == BrowserFlag.On:
-                                needs_render = BrowserFlag.On
+                            if shell.try_coalesce_dom_text_event(ev) == 1:
+                                pending_dom_refresh = BrowserFlag.On
+                            else:
+                                if pending_dom_refresh == BrowserFlag.On:
+                                    if shell.flush_deferred_page_interaction() == BrowserFlag.On:
+                                        needs_render = BrowserFlag.On
+                                    pending_dom_refresh = BrowserFlag.Off
+                                if shell.apply_window_event(ev) == BrowserFlag.On:
+                                    needs_render = BrowserFlag.On
+                                val win_act = shell.take_pending_window_action()
+                                if win_act == "drag_window":
+                                    val _ = browser_window_drag(gui)
+                                elif win_act == "minimize":
+                                    val _ = browser_window_set_minimized(gui, true)
+                                elif win_act == "toggle_maximize":
+                                    val next_max = not browser_window_is_maximized(gui)
+                                    val _ = browser_window_set_maximized(gui, next_max)
+                                    shell.controller.status_message = if next_max: "Window maximize" else: "Window restore"
                     polled = polled + 1
                     if shell.should_close == BrowserFlag.On:
                         break
                 if has_pending_move == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
                     if shell.apply_window_event(pending_move) == BrowserFlag.On:
                         needs_render = BrowserFlag.On
+                if pending_dom_refresh == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
+                    if shell.flush_deferred_page_interaction() == BrowserFlag.On:
+                        needs_render = BrowserFlag.On
 
                 if needs_render == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
                     last_frame = shell.render_current_frame()
-                    val summary = shell.controller.state_summary()
-                    val why = if last_frame.reason != "": " ({last_frame.reason})" else: ""
-                    print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={last_frame.width.value}x{last_frame.height.value}px backend={last_frame.backend}{why}"
+                    if trace_frames or shell.compositor.nav_seq.value != last_logged_nav_seq:
+                        last_logged_nav_seq = shell.compositor.nav_seq.value
+                        val summary = shell.controller.state_summary()
+                        val why = if last_frame.reason != "": " ({last_frame.reason})" else: ""
+                        print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={last_frame.width.value}x{last_frame.height.value}px backend={last_frame.backend}{why}"
                     val expected_len = (last_frame.width.value * last_frame.height.value).to_i64()
                     if last_frame.width.value <= 0 or last_frame.height.value <= 0 or last_frame.pixels.len() != expected_len:
                         print "Warning: browser frame degraded ({last_frame.backend}: {last_frame.reason})"
                         shell.controller.status_message = "Render degraded: {last_frame.reason}"
                         shell.compositor.mark_chrome_dirty()
-                    elif browser_window_present_frame(gui, last_frame) == BrowserFlag.Off:
+                    elif (if shell.compositor.last_frame_is_partial == BrowserFlag.On:
+                        browser_window_present_dirty_rect(
+                            gui,
+                            shell.compositor.last_dirty_x,
+                            shell.compositor.last_dirty_y,
+                            shell.compositor.last_dirty_w,
+                            shell.compositor.last_dirty_h,
+                            last_frame
+                        )
+                    else:
+                        browser_window_present_frame(gui, last_frame)) == BrowserFlag.Off:
                         if listener_fd >= 0:
                             _ = tcp_fd_close(listener_fd)
                         gui.close()

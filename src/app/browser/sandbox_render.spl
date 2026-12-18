@@ -29,10 +29,13 @@
 # route exists to remove.
 
 use os.hosted.hosted_browser_render_session.{
+    HostedBrowserRenderSession,
+    HostedBrowserRenderedFrame,
     hosted_browser_render_session_open,
     hosted_browser_render_session_close,
     hosted_browser_render_session_frame
 }
+use os.compositor.compositor_engine2d.{Engine2dDrawIrAdvResult}
 use std.io_runtime.{file_exists}
 
 val BROWSER_SANDBOX_RENDER_TIMEOUT_MS: i64 = 4000
@@ -51,13 +54,13 @@ pub fn browser_sandbox_render_pixels(
     # on the launch path's error propagation.
     if not file_exists(executable):
         return Err("sandboxed worker executable not found: {executable}")
-    val session = match hosted_browser_render_session_open(
+    val session: HostedBrowserRenderSession = match hosted_browser_render_session_open(
         executable, 1, width, height, BROWSER_SANDBOX_RENDER_TIMEOUT_MS
     ):
         Ok(opened): opened
         Err(reason): return Err("sandboxed {reason}")
 
-    val frame = match hosted_browser_render_session_frame(
+    val frame: HostedBrowserRenderedFrame = match hosted_browser_render_session_frame(
         session, "init", html, BROWSER_SANDBOX_RENDER_TIMEOUT_MS
     ):
         Ok(rendered): rendered
@@ -68,14 +71,15 @@ pub fn browser_sandbox_render_pixels(
     val closed = hosted_browser_render_session_close(session)
     if not closed:
         return Err("sandboxed renderer cleanup failed")
-    if frame.raster.fallback_required:
+    val raster: Engine2dDrawIrAdvResult = frame.raster
+    if raster.fallback_required:
         return Err("software raster requested a fallback path")
     # A jailed render that produced no commands is a failure, not an empty
     # page: it is what a crashed or muzzled worker also looks like, and
     # returning a blank buffer would present it as a successful render.
-    if frame.raster.rendered_command_count <= 0:
+    if raster.rendered_command_count <= 0:
         return Err("sandboxed render produced no draw commands")
-    if frame.raster.pixels.len() != (width * height).to_i64():
+    if raster.pixels.len() != (width * height).to_i64():
         return Err("sandboxed render size mismatch")
-    Ok(frame.raster.pixels)
+    Ok(raster.pixels)
 

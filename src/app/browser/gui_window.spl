@@ -14,12 +14,13 @@
 # container providing one), same as app.ui.browser.
 
 use nogc_sync_mut.ui.gui_renderer.{
-    GuiRenderer, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
+    GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
     GUI_EVT_MOVED, GUI_EVT_FOCUSED, GUI_EVT_UNFOCUSED, GUI_EVT_SCALE_CHANGED,
     GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT,
     GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL
 }
 use nogc_sync_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, rt_write_u32s_to_raw}
 use app.browser.browser_types.{
     BrowserWindowEvent, BrowserWindowEventKind, BrowserModifiers, BrowserModifierFlag,
     BrowserCoord, BrowserPixelSize, BrowserWheelDelta, BrowserMouseButton,
@@ -220,6 +221,108 @@ pub fn browser_window_present_frame(g: GuiRenderer, frame: BrowserRenderFrameBuf
     print "Error: failed to present the rendered frame to the window"
     BrowserFlag.Off
 
+var _browser_dirty_stage_ptr: i64 = 0
+var _browser_dirty_stage_cap: i64 = 0
+
+@unsafe(reason: "reuses a bounded native staging buffer for partial dirty-rect window blits", capabilities: [ffi, raw_ptr])
+fn _browser_ensure_dirty_stage_ptr(pixel_count: i64) -> i64:
+    val need_bytes = pixel_count * 4
+    if need_bytes <= 0:
+        return 0
+    if _browser_dirty_stage_ptr != 0 and _browser_dirty_stage_cap >= need_bytes:
+        return _browser_dirty_stage_ptr
+    if _browser_dirty_stage_ptr != 0:
+        raw_free(_browser_dirty_stage_ptr, _browser_dirty_stage_cap)
+        _browser_dirty_stage_ptr = 0
+        _browser_dirty_stage_cap = 0
+    val ptr = raw_alloc(need_bytes)
+    if ptr != 0:
+        _browser_dirty_stage_ptr = ptr
+        _browser_dirty_stage_cap = need_bytes
+    ptr
+
+# reason: partial dirty-rect blit coordinates matching GuiRenderer.stage_blit_rect API
+# @allow(primitive_api)
+pub fn browser_window_present_dirty_rect(
+    g: GuiRenderer,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    frame: BrowserRenderFrameBuffer
+) -> BrowserFlag:
+    """Blit only the modified sub-rectangle into winit staging via
+    `GuiRenderer.stage_blit_rect` + `present_staged`, falling back to full
+    present when dirty bounds cover or miss the surface."""
+    val w = frame.width.value
+    val h = frame.height.value
+    if w <= 0 or h <= 0:
+        return BrowserFlag.Off
+    if frame.pixels.len() != (w * h).to_i64():
+        return BrowserFlag.Off
+    if rx < 0 or ry < 0 or rw <= 0 or rh <= 0 or rx + rw > w or ry + rh > h:
+        return browser_window_present_frame(g, frame)
+    if rw == w and rh == h and rx == 0 and ry == 0:
+        return browser_window_present_frame(g, frame)
+    val count64 = rw.to_i64() * rh.to_i64()
+    var patch: [u32] = [0u32; count64.to_i32()]
+    val w64 = w.to_i64()
+    val rx64 = rx.to_i64()
+    val rw64 = rw.to_i64()
+    if rx == 0 and rw == w:
+        patch.write_span(frame.pixels, 0, ry.to_i64() * w64, count64)
+    else:
+        var row: i32 = 0
+        while row < rh:
+            patch.write_span(frame.pixels, row.to_i64() * rw64, (ry + row).to_i64() * w64 + rx64, rw64)
+            row = row + 1
+    var renderer = g
+    val raw_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        _browser_ensure_dirty_stage_ptr(count64)
+    if raw_ptr != 0:
+        val copied = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_write_u32s_to_raw(raw_ptr, patch)
+        if copied == count64:
+            if renderer.stage_blit_rect(rx64, ry.to_i64(), rw64, rh.to_i64(), 0, 0, rw64, rh.to_i64(), raw_ptr):
+                if renderer.present_staged(w64, h.to_i64()):
+                    return BrowserFlag.On
+    if renderer.stage_blit_argb_u32(rx64, ry.to_i64(), rw64, rh.to_i64(), w64, h.to_i64(), patch):
+        if renderer.present_staged(w64, h.to_i64()):
+            return BrowserFlag.On
+    browser_window_present_frame(g, frame)
+
+pub fn browser_window_set_decorations(g: GuiRenderer, decorated: bool) -> bool:
+    """Toggle native OS window decorations for single-CSD chrome mode."""
+    g.set_decorations(decorated)
+
+pub fn browser_window_drag(g: GuiRenderer) -> bool:
+    """Initiate native OS window drag move from empty CSD tab-bar space."""
+    g.drag_window()
+
+pub fn browser_window_drag_resize(g: GuiRenderer, direction: i64) -> bool:
+    """Initiate native OS window 8-edge/corner resize drag."""
+    g.drag_resize_window(direction)
+
+pub fn browser_window_set_minimized(g: GuiRenderer, minimized: bool) -> bool:
+    """Minimize or restore the OS browser window."""
+    g.set_minimized(minimized)
+
+pub fn browser_window_set_maximized(g: GuiRenderer, maximized: bool) -> bool:
+    """Maximize or restore the OS browser window."""
+    g.set_maximized(maximized)
+
+pub fn browser_window_is_maximized(g: GuiRenderer) -> bool:
+    """Query whether the OS browser window is currently maximized."""
+    g.is_maximized()
+
+pub fn browser_window_scale_pointer(g: GuiRenderer, ev_x: f64, ev_y: f64, surf_w: i64, surf_h: i64) -> [i64]:
+    """Scale raw window pointer coordinates into surface coordinates."""
+    g.scale_pointer_to_surface(ev_x, ev_y, surf_w, surf_h)
+
+pub fn browser_window_hit_test_resize_edge(g: GuiRenderer, px: i64, py: i64, surf_w: i64, surf_h: i64, border: i64) -> i64:
+    """Hit-test surface pointer position against 8 CSD window resize edges."""
+    g.hit_test_resize_edge(px, py, surf_w, surf_h, border)
+
 pub fn browser_window_sleep(duration: BrowserTimeMillis):
     """Sleep for a nominal millisecond interval while polling events."""
     if duration.value > 0:
@@ -228,6 +331,14 @@ pub fn browser_window_sleep(duration: BrowserTimeMillis):
 pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
     """Poll one raw OS window event from GuiRenderer.poll_event() as a nominal BrowserWindowEvent."""
     val ev = g.poll_event()
+    _gui_event_to_browser_event(g, ev, 0, 0, false)
+
+pub fn browser_window_poll_event_scaled(g: GuiRenderer, surf_w: i64, surf_h: i64) -> BrowserWindowEvent:
+    """Poll one OS window event and scale pointer coordinates via GuiRenderer.scale_pointer_to_surface."""
+    val ev = g.poll_event()
+    _gui_event_to_browser_event(g, ev, surf_w, surf_h, true)
+
+fn _gui_event_to_browser_event(g: GuiRenderer, ev: GuiWindowEvent, surf_w: i64, surf_h: i64, scale_ptrs: bool) -> BrowserWindowEvent:
     if ev.kind == GUI_EVT_NONE:
         return BrowserWindowEvent.none()
     if ev.kind == GUI_EVT_CLOSE:
@@ -331,10 +442,17 @@ pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
         )
     if ev.kind == GUI_EVT_MOUSE_BUTTON:
         val kind = if ev.pressed: BrowserWindowEventKind.MouseDown else: BrowserWindowEventKind.MouseUp
+        var px_i32 = _coord_f64_to_i32(ev.x)
+        var py_i32 = _coord_f64_to_i32(ev.y)
+        if scale_ptrs and surf_w > 0 and surf_h > 0:
+            val scaled = g.scale_pointer_to_surface(ev.x, ev.y, surf_w, surf_h)
+            if scaled.len() >= 2:
+                px_i32 = scaled[0].to_i32()
+                py_i32 = scaled[1].to_i32()
         return BrowserWindowEvent(
             kind: kind,
-            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
-            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            x: BrowserCoord(value: px_i32),
+            y: BrowserCoord(value: py_i32),
             width: BrowserPixelSize(value: 0),
             height: BrowserPixelSize(value: 0),
             wheel_x: BrowserWheelDelta(value: 0),
@@ -346,10 +464,17 @@ pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
             modifiers: BrowserModifiers.none()
         )
     if ev.kind == GUI_EVT_MOUSE_MOVED:
+        var px_i32 = _coord_f64_to_i32(ev.x)
+        var py_i32 = _coord_f64_to_i32(ev.y)
+        if scale_ptrs and surf_w > 0 and surf_h > 0:
+            val scaled = g.scale_pointer_to_surface(ev.x, ev.y, surf_w, surf_h)
+            if scaled.len() >= 2:
+                px_i32 = scaled[0].to_i32()
+                py_i32 = scaled[1].to_i32()
         return BrowserWindowEvent(
             kind: BrowserWindowEventKind.MouseMove,
-            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
-            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            x: BrowserCoord(value: px_i32),
+            y: BrowserCoord(value: py_i32),
             width: BrowserPixelSize(value: 0),
             height: BrowserPixelSize(value: 0),
             wheel_x: BrowserWheelDelta(value: 0),

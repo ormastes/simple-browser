@@ -37,16 +37,18 @@
 
 use std.io_runtime.{env_get}
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{
-    render_html_to_pixel_array,
-    render_html_to_pixel_array_at_scroll,
     browser_upload_vulkan_pixels
 }
 use std.blink.lane.html_pixels.{blink_render_html_to_pixel_array}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
-use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
-    simple_web_render_html_to_readback_with_engine2d_backend,
-    simple_web_render_html_to_readback_with_engine2d_backend_at_scroll
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_scroll,
+    simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images,
+    simple_web_layout_render_html_readback_engine2d_result,
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale
 }
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
 use app.browser.browser_types.{
     BrowserBackendPreference, BrowserFlag, BrowserViewportExtent, BrowserRenderFrameBuffer
 }
@@ -91,6 +93,34 @@ pub fn browser_render_lane_selected() -> text:
     else:
         BROWSER_RENDER_LANE_DEFAULT
 
+fn _render_cpu_engine2d_pixels(html: text, width: i32, height: i32, scroll_y: i32) -> [u32]:
+    _render_cpu_engine2d_pixels_with_images(html, width, height, scroll_y, -1, [])
+
+fn _render_cpu_engine2d_pixels_with_images(
+    html: text, width: i32, height: i32, scroll_y: i32,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images(
+        html, width, height, scroll_y, "cpu", animation_time_ms, images
+    )
+
+fn _render_backend_readback(html: text, width: i32, height: i32, scroll_y: i32, backend_name: text) -> Engine2DReadback:
+    _render_backend_readback_with_images(html, width, height, scroll_y, -1, [], backend_name)
+
+fn _render_backend_readback_with_images(
+    html: text, width: i32, height: i32, scroll_y: i32,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource],
+    backend_name: text
+) -> Engine2DReadback:
+    if scroll_y == 0 and animation_time_ms <= 0 and images.len() == 0:
+        simple_web_layout_render_html_readback_engine2d_result(
+            html, width, height, backend_name
+        ).readback
+    else:
+        simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+            html, width, height, 1, backend_name, animation_time_ms, scroll_y, images
+        ).readback
+
 pub fn render_html_to_pixel_array_via(lane: text, html: text,
                                       width: i32, height: i32) -> [u32]:
     """Render `html` at `width` x `height` through the named lane.
@@ -105,7 +135,7 @@ pub fn render_html_to_pixel_array_via(lane: text, html: text,
     elif lane == BROWSER_RENDER_LANE_DIRECTX:
         browser_render_html_directx(html, width, height).pixels
     else:
-        render_html_to_pixel_array(html, width, height)
+        _render_cpu_engine2d_pixels(html, width, height, 0)
 
 # Result of the vulkan lane, with honest provenance.
 #   backend  : "vulkan" when the device readback actually happened,
@@ -176,16 +206,23 @@ pub fn browser_render_html_vulkan_gpu_paint(html: text, width: i32, height: i32)
 @allow(primitive_api)
 pub fn browser_render_html_vulkan_gpu_paint_at_scroll(html: text, width: i32, height: i32, scroll_y: i32) -> BrowserVulkanFrame:
     """PAINT `html` at `scroll_y` on the GPU via Engine2D DrawIR Vulkan."""
-    val rb = if scroll_y == 0:
-        simple_web_render_html_to_readback_with_engine2d_backend(html, width, height, "vulkan")
-    else:
-        simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(html, width, height, scroll_y, "vulkan")
+    _browser_render_html_vulkan_gpu_paint_impl(html, width, height, scroll_y, -1, [])
+
+fn _browser_render_html_vulkan_gpu_paint_impl(
+    html: text, width: i32, height: i32, scroll_y: i32,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> BrowserVulkanFrame:
+    val rb = _render_backend_readback_with_images(
+        html, width, height, scroll_y, animation_time_ms, images, "vulkan"
+    )
     if rb.source == "device_readback" and rb.pixels.len() == (width * height).to_i64():
         return BrowserVulkanFrame(pixels: rb.pixels, backend: "vulkan", reason: "")
-    val fallback_px = if scroll_y == 0:
-        render_html_to_pixel_array(html, width, height)
+    val fallback_px = if rb.pixels.len() == (width * height).to_i64():
+        rb.pixels
     else:
-        render_html_to_pixel_array_at_scroll(html, width, height, scroll_y)
+        _render_cpu_engine2d_pixels_with_images(
+            html, width, height, scroll_y, animation_time_ms, images
+        )
     BrowserVulkanFrame(
         pixels: fallback_px,
         backend: "software",
@@ -208,7 +245,15 @@ pub fn browser_render_html_vulkan(html: text, width: i32, height: i32) -> Browse
 # reason: scrolled twin of browser_render_html_vulkan; mirrors width/height/scroll_y i32 API.
 @allow(primitive_api)
 pub fn browser_render_html_vulkan_at_scroll(html: text, width: i32, height: i32, scroll_y: i32) -> BrowserVulkanFrame:
-    val gpu = browser_render_html_vulkan_gpu_paint_at_scroll(html, width, height, scroll_y)
+    _browser_render_html_vulkan_impl(html, width, height, scroll_y, -1, [])
+
+fn _browser_render_html_vulkan_impl(
+    html: text, width: i32, height: i32, scroll_y: i32,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> BrowserVulkanFrame:
+    val gpu = _browser_render_html_vulkan_gpu_paint_impl(
+        html, width, height, scroll_y, animation_time_ms, images
+    )
     if gpu.backend == "vulkan":
         return gpu
     _browser_vulkan_present_pixels(gpu.pixels, width, height)
@@ -242,18 +287,23 @@ pub fn browser_render_html_directx(html: text, width: i32, height: i32) -> Brows
 # reason: scrolled DirectX twin of browser_render_html_directx; mirrors width/height/scroll_y i32 API.
 @allow(primitive_api)
 pub fn browser_render_html_directx_at_scroll(html: text, width: i32, height: i32, scroll_y: i32) -> BrowserVulkanFrame:
-    val rb = if scroll_y == 0:
-        simple_web_render_html_to_readback_with_engine2d_backend(html, width, height, "directx")
-    else:
-        simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(html, width, height, scroll_y, "directx")
+    _browser_render_html_directx_impl(html, width, height, scroll_y, -1, [])
+
+fn _browser_render_html_directx_impl(
+    html: text, width: i32, height: i32, scroll_y: i32,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> BrowserVulkanFrame:
+    val rb = _render_backend_readback_with_images(
+        html, width, height, scroll_y, animation_time_ms, images, "directx"
+    )
     if rb.source == "device_readback" and rb.pixels.len() == (width * height).to_i64():
         return BrowserVulkanFrame(pixels: rb.pixels, backend: "directx", reason: "")
     val fallback_pixels = if rb.pixels.len() == (width * height).to_i64():
         rb.pixels
-    elif scroll_y == 0:
-        render_html_to_pixel_array(html, width, height)
     else:
-        render_html_to_pixel_array_at_scroll(html, width, height, scroll_y)
+        _render_cpu_engine2d_pixels_with_images(
+            html, width, height, scroll_y, animation_time_ms, images
+        )
     BrowserVulkanFrame(
         pixels: fallback_pixels,
         backend: "software",
@@ -271,16 +321,31 @@ pub fn browser_render_html_frame_via(lane: text, html: text,
 pub fn browser_render_html_frame_via_at_scroll(lane: text, html: text,
                                                width: i32, height: i32,
                                                scroll_y: i32) -> BrowserVulkanFrame:
+    browser_render_html_frame_via_at_scroll_with_images(
+        lane, html, width, height, scroll_y, -1, []
+    )
+
+# reason: forwarded scrolled+images entry point so session image resources survive vulkan/directx lanes
+# @allow(primitive_api)
+pub fn browser_render_html_frame_via_at_scroll_with_images(
+    lane: text, html: text, width: i32, height: i32, scroll_y: i32,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> BrowserVulkanFrame:
     if lane == BROWSER_RENDER_LANE_BLINK:
         BrowserVulkanFrame(pixels: blink_render_html_to_pixel_array(html, width, height),
                            backend: "blink-cpu", reason: "")
     elif lane == BROWSER_RENDER_LANE_VULKAN:
-        browser_render_html_vulkan_at_scroll(html, width, height, scroll_y)
+        _browser_render_html_vulkan_impl(html, width, height, scroll_y, animation_time_ms, images)
     elif lane == BROWSER_RENDER_LANE_DIRECTX:
-        browser_render_html_directx_at_scroll(html, width, height, scroll_y)
+        _browser_render_html_directx_impl(html, width, height, scroll_y, animation_time_ms, images)
     else:
-        BrowserVulkanFrame(pixels: render_html_to_pixel_array_at_scroll(html, width, height, scroll_y),
-                           backend: "cpu", reason: "")
+        BrowserVulkanFrame(
+            pixels: _render_cpu_engine2d_pixels_with_images(
+                html, width, height, scroll_y, animation_time_ms, images
+            ),
+            backend: "cpu",
+            reason: ""
+        )
 
 pub fn browser_render_html_frame(html: text, width: i32, height: i32) -> BrowserVulkanFrame:
     """`browser_render_html_frame_via` on the lane this process selected."""

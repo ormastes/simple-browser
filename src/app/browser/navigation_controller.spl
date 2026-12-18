@@ -19,7 +19,7 @@ use std.gc_async_mut.web.browser_session_url.{
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_ui_access.*
-use app.io.env_ops.{env_get}
+use std.nogc_async_mut.io.env_ops.{env_get}
 use common.ui.access.{WinTextActionRequest}
 use app.browser.browser_types.{
     BrowserFlag, BrowserFocusTarget, BrowserLoadStatus, BrowserSecurityLevel,
@@ -37,7 +37,7 @@ use app.browser.https_credential_guard.{
 use app.browser.page_loader.{
     BROWSER_PAGE_HOME_URL, BrowserPageLoadResult, BrowserPageLoadStatus,
     browser_url_scheme_allowed, browser_scheme_denial_reason,
-    browser_load_page_hop, browser_load_page_html, browser_load_page_with_headers
+    browser_load_page_hop, browser_load_page_hop_with_body, browser_load_page_html, browser_load_page_with_headers
 }
 use app.browser.subresource_pump.{browser_drain_subresources}
 use app.browser.bookmark_store.{
@@ -123,101 +123,126 @@ fn _find_last_substr(hay: text, needle: text) -> i64:
         return idx
     -1
 
+fn _find_ascii_ci_from(hay: text, needle_lower: text, start_pos: i64) -> i64:
+    """Byte-safe ASCII case-insensitive substring search starting at byte `start_pos`.
+    Avoids `hay.lower()`, which can shift UTF-8 byte offsets on non-ASCII text."""
+    val n = hay.byte_len()
+    val m = needle_lower.byte_len()
+    if m <= 0:
+        return if start_pos <= n: start_pos else: -1
+    if start_pos < 0 or start_pos + m > n:
+        return -1
+    val first = needle_lower.byte_at(0)
+    val first_alt = if first >= 97 and first <= 122: first - 32 else: first
+    var i = start_pos
+    val limit = n - m
+    while i <= limit:
+        val hb0 = hay.byte_at(i)
+        if hb0 == first or hb0 == first_alt:
+            var matched = true
+            var j: i64 = 1
+            while j < m:
+                var b = hay.byte_at(i + j)
+                if b >= 65 and b <= 90:
+                    b = b + 32
+                if b != needle_lower.byte_at(j):
+                    matched = false
+                    break
+                j = j + 1
+            if matched:
+                return i
+        i = i + 1
+    -1
+
 fn _strip_large_page_scripts(html: text) -> text:
     """Strip inline <script> blocks on oversized pages during live interactive
     browsing to avoid interpreter stalls on minified production bundles."""
-    val lo = html.lower()
     var parts: [text] = []
     var pos: i64 = 0
     val n = html.byte_len()
     while pos < n:
-        val rest_lo = lo.slice(pos, n)
-        val off = _find_substr_from_zero(rest_lo, "<script")
-        if off < 0:
+        val start_idx = _find_ascii_ci_from(html, "<script", pos)
+        if start_idx < 0:
             parts.push(html.slice(pos, n))
             break
-        val start_idx = pos + off
         parts.push(html.slice(pos, start_idx))
-        val after_open = lo.slice(start_idx, n)
-        val c_off = _find_substr_from_zero(after_open, "</script>")
-        if c_off >= 0:
-            pos = start_idx + c_off + 9
+        val close_idx = _find_ascii_ci_from(html, "</script>", start_idx)
+        if close_idx >= 0:
+            pos = close_idx + 9
         else:
-            val g_off = _find_substr_from_zero(after_open, ">")
-            if g_off >= 0:
-                pos = start_idx + g_off + 1
+            val gt_idx = _find_ascii_ci_from(html, ">", start_idx)
+            if gt_idx >= 0:
+                pos = gt_idx + 1
             else:
                 pos = n
     parts.join("")
 
 fn _strip_large_inline_svgs(html: text) -> text:
-    """Strip oversized inline <svg> blocks (>512 bytes) on live pages so AST
+    """Strip oversized inline <svg> blocks (>65536 bytes) on live pages so AST
     HTML parsing does not exhaust the render budget before layout and paint."""
-    val lo = html.lower()
     var parts: [text] = []
     var pos: i64 = 0
     val n = html.byte_len()
     while pos < n:
-        val rest_lo = lo.slice(pos, n)
-        val off = _find_substr_from_zero(rest_lo, "<svg")
-        if off < 0:
+        val start_idx = _find_ascii_ci_from(html, "<svg", pos)
+        if start_idx < 0:
             parts.push(html.slice(pos, n))
             break
-        val start_idx = pos + off
-        val after_open = lo.slice(start_idx, n)
-        val c_off = _find_substr_from_zero(after_open, "</svg>")
-        if c_off < 0:
+        val close_idx = _find_ascii_ci_from(html, "</svg>", start_idx)
+        if close_idx < 0:
             parts.push(html.slice(pos, n))
             break
-        if c_off > 512:
+        val svg_len = close_idx - start_idx
+        if svg_len > 65536:
             parts.push(html.slice(pos, start_idx))
         else:
-            parts.push(html.slice(pos, start_idx + c_off + 6))
-        pos = start_idx + c_off + 6
+            parts.push(html.slice(pos, close_idx + 6))
+        pos = close_idx + 6
     parts.join("")
 
 fn _trim_large_page_styles(html: text) -> text:
     """Trim oversized <style> blocks on live pages using a document-wide
-    cumulative CSS budget (384 bytes) so multi-style pages keep layout fast."""
-    val lo = html.lower()
+    cumulative CSS budget (262144 bytes) so multi-style pages keep layout fast."""
     var parts: [text] = []
     var pos: i64 = 0
     val n = html.byte_len()
-    var remaining_css: i64 = 384
+    var remaining_css: i64 = 262144
     while pos < n:
-        val rest_lo = lo.slice(pos, n)
-        val off = _find_substr_from_zero(rest_lo, "<style")
-        if off < 0:
+        val start_idx = _find_ascii_ci_from(html, "<style", pos)
+        if start_idx < 0:
             parts.push(html.slice(pos, n))
             break
-        val start_idx = pos + off
-        val after_open = lo.slice(start_idx, n)
-        val g_off = _find_substr_from_zero(after_open, ">")
-        if g_off < 0:
+        val gt_idx = _find_ascii_ci_from(html, ">", start_idx)
+        if gt_idx < 0:
             parts.push(html.slice(pos, n))
             break
-        val body_start = start_idx + g_off + 1
-        val rest_after_tag = lo.slice(body_start, n)
-        val c_off = _find_substr_from_zero(rest_after_tag, "</style>")
-        if c_off < 0:
+        val body_start = gt_idx + 1
+        val close_idx = _find_ascii_ci_from(html, "</style>", body_start)
+        if close_idx < 0:
             parts.push(html.slice(pos, n))
             break
+        val css_len = close_idx - body_start
         if remaining_css <= 0:
             parts.push(html.slice(pos, start_idx))
-        elif c_off <= remaining_css:
-            parts.push(html.slice(pos, body_start + c_off + 8))
-            remaining_css = remaining_css - c_off
+        elif css_len <= remaining_css:
+            parts.push(html.slice(pos, close_idx + 8))
+            remaining_css = remaining_css - css_len
         else:
-            val prefix = html.slice(body_start, body_start + remaining_css)
-            val rb = _find_last_substr(prefix, "}")
-            if rb >= 0:
-                parts.push(html.slice(pos, body_start))
-                parts.push(prefix.slice(0, rb + 1))
-                parts.push(html.slice(body_start + c_off, body_start + c_off + 8))
+            var limit = body_start + remaining_css
+            if limit > close_idx:
+                limit = close_idx
+            var rb = limit - 1
+            while rb >= body_start:
+                if html.byte_at(rb) == 125:
+                    break
+                rb = rb - 1
+            if rb >= body_start:
+                parts.push(html.slice(pos, rb + 1))
+                parts.push(html.slice(close_idx, close_idx + 8))
             else:
                 parts.push(html.slice(pos, start_idx))
             remaining_css = 0
-        pos = body_start + c_off + 8
+        pos = close_idx + 8
     parts.join("")
 
 fn _merge_hop_headers(sanitized_prev: text, session_headers: text) -> text:
@@ -507,6 +532,17 @@ impl BrowserNavigationController:
                 self.status_message = reason
                 BrowserFlag.Off
 
+    me replace_address_text(input: text) -> BrowserFlag:
+        self.focus_address_bar(BrowserFlag.On)
+        match self.session.apply_address_update("", input, true):
+            Ok(updated):
+                self.address_select_all = BrowserFlag.Off
+                self.address_cursor = BrowserCoord(value: updated.byte_len().to_i32())
+                BrowserFlag.On
+            Err(reason):
+                self.status_message = reason
+                BrowserFlag.Off
+
     me backspace_address() -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return BrowserFlag.Off
@@ -766,7 +802,9 @@ impl BrowserNavigationController:
                             message: tls_report.reason
                         )
                     verified_tls_report = Some(tls_report)
-            var page_res = browser_load_page_hop(cur_req.url, cur_req.method, cur_headers)
+            var page_res = browser_load_page_hop_with_body(
+                cur_req.url, cur_req.method, cur_headers, cur_req.body, cur_req.content_type
+            )
             if page_res.status == BrowserPageLoadStatus.Unauthorized:
                 val challenge = parse_http_401_challenge(page_res.http_status_code, page_res.headers)
                 if challenge.status == AuthChallengeStatus.Valid:
@@ -778,7 +816,9 @@ impl BrowserNavigationController:
                                 safe_retry.allowed_headers + "\r\n" + auth.header_line
                             else:
                                 auth.header_line
-                            page_res = browser_load_page_hop(cur_req.url, cur_req.method, retry_headers)
+                            page_res = browser_load_page_hop_with_body(
+                                cur_req.url, cur_req.method, retry_headers, cur_req.body, cur_req.content_type
+                            )
             match page_res.status:
                 case BrowserPageLoadStatus.Redirect:
                     val redir_code: i32 = match page_res.http_status_code:
@@ -854,7 +894,7 @@ impl BrowserNavigationController:
                         if full_css: no_svg else: _trim_large_page_styles(no_svg)
                     else:
                         page_res.body
-                    val needs_js = commit_body.lower().contains("<script")
+                    val needs_js = _find_ascii_ci_from(commit_body, "<script", 0) >= 0
                     self.session.runtime_enabled = needs_js
                     if not needs_js:
                         self.session.runtime_state = None
@@ -869,8 +909,7 @@ impl BrowserNavigationController:
                     )
                     match self.session.commit_network_response(resp):
                         Ok(_):
-                            if not (self.live_fetch_enabled == BrowserFlag.On and not full_js and body_bytes > 65536):
-                                self.session = browser_drain_subresources(self.session)
+                            self.session = browser_drain_subresources(self.session)
                             self.load_status = BrowserLoadStatus.Committed
                             self.last_error = ""
                             if val Some(r) = verified_tls_report:
