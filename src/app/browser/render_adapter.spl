@@ -20,6 +20,7 @@ use app.ui.render.ansi.{colorize, BOLD, DIM, CYAN, GREEN, RED}
 use app.ui.render.css.{css_for_components}
 use app.browser.render_lane.{browser_render_html_to_pixel_array, browser_render_html_frame,
     browser_render_html_frame_at_scroll, browser_render_html_frame_via_at_scroll,
+    browser_render_html_frame_via_at_scroll_with_images,
     BrowserVulkanFrame, BROWSER_RENDER_LANE_LIVE,
     BROWSER_RENDER_LANE_VULKAN, BROWSER_RENDER_LANE_DIRECTX}
 use app.browser.render_lane.{browser_render_lane_selected, browser_render_lane_for_backend}
@@ -46,9 +47,7 @@ use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_url.{normalize_network_navigation_url}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
-    simple_web_current_media_preferences,
-    simple_web_layout_render_html_software_pixels,
-    simple_web_layout_render_html_software_pixels_at_scroll
+    simple_web_current_media_preferences
 }
 
 val SIMPLE_BROWSER_HOME_URL: text = "simple://home"
@@ -326,7 +325,10 @@ pub fn browser_session_frame_at_time_and_scroll(
             val lane = browser_render_lane_selected()
             if (lane == BROWSER_RENDER_LANE_VULKAN or lane == BROWSER_RENDER_LANE_DIRECTX) and not html.lower().contains("@keyframes"):
                 val post_html = session.render_html_document()
-                return browser_render_html_frame_via_at_scroll(lane, post_html, width, height, scroll_y)
+                val post_images = session.render_image_resources(post_html, 1)
+                return browser_render_html_frame_via_at_scroll_with_images(
+                    lane, post_html, width, height, scroll_y, time_ms, post_images
+                )
             BrowserVulkanFrame(
                 pixels: session.render_to_pixels(width, height).pixel_data,
                 backend: "cpu-session",
@@ -546,20 +548,6 @@ pub fn browser_render_session_document_with_backend(
                     pixels: [], backend: "refused", reason: "sandbox worker failed"
                 )
     val lane = browser_render_lane_for_backend(pref)
-    if pref == BrowserBackendPreference.Cpu and lane == BROWSER_RENDER_LANE_LIVE:
-        val raw_budget = (env_get("SIMPLE_WEB_RENDER_BUDGET_MS") ?? "").trim().to_int() ?? 0
-        val budget_ms: i64 = if raw_budget > 0: raw_budget else: 3500
-        val px = if scroll_y == 0:
-            simple_web_layout_render_html_software_pixels(html, w, h, budget_ms)
-        else:
-            simple_web_layout_render_html_software_pixels_at_scroll(html, w, h, scroll_y, budget_ms)
-        return BrowserRenderFrameBuffer(
-            width: extent.width,
-            height: extent.height,
-            pixels: px,
-            backend: "cpu",
-            reason: ""
-        )
     val frame = browser_render_html_frame_via_at_scroll(lane, html, w, h, scroll_y)
     BrowserRenderFrameBuffer(
         width: extent.width,

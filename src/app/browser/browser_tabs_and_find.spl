@@ -15,27 +15,40 @@ use app.browser.browser_types.{
     BrowserTabItem, BrowserFindBarState
 }
 
+fn _find_match_ascii_tag_ci(html: text, offset: i64, n: i64, lit: text) -> bool:
+    val m = lit.byte_len()
+    if offset + m > n:
+        return false
+    var k: i64 = 0
+    while k < m:
+        var hb = html.byte_at(offset + k)
+        if hb >= 65 and hb <= 90:
+            hb = hb + 32
+        if hb != lit.byte_at(k):
+            return false
+        k = k + 1
+    true
+
 fn _strip_html_tags_for_find(html: text) -> text:
     if html == "":
         return ""
     var out: [text] = []
     var in_tag = false
     var in_hidden_block = false
-    val lower = html.lower()
     var i: i64 = 0
     val n = html.byte_len()
     while i < n:
         val b = html.byte_at(i)
         if b == 60:  # '<'
-            if ((i + 7 <= n and lower.slice(i, i + 7) == "<script") or
-                (i + 6 <= n and lower.slice(i, i + 6) == "<style") or
-                (i + 5 <= n and lower.slice(i, i + 5) == "<head") or
-                (i + 6 <= n and lower.slice(i, i + 6) == "<title")):
+            if (_find_match_ascii_tag_ci(html, i, n, "<script") or
+                _find_match_ascii_tag_ci(html, i, n, "<style") or
+                _find_match_ascii_tag_ci(html, i, n, "<head") or
+                _find_match_ascii_tag_ci(html, i, n, "<title")):
                 in_hidden_block = true
-            elif ((i + 9 <= n and lower.slice(i, i + 9) == "</script>") or
-                  (i + 8 <= n and lower.slice(i, i + 8) == "</style>") or
-                  (i + 7 <= n and lower.slice(i, i + 7) == "</head>") or
-                  (i + 8 <= n and lower.slice(i, i + 8) == "</title>")):
+            elif (_find_match_ascii_tag_ci(html, i, n, "</script>") or
+                  _find_match_ascii_tag_ci(html, i, n, "</style>") or
+                  _find_match_ascii_tag_ci(html, i, n, "</head>") or
+                  _find_match_ascii_tag_ci(html, i, n, "</title>")):
                 in_hidden_block = false
             in_tag = true
         elif b == 62:  # '>'

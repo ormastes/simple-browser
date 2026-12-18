@@ -13,11 +13,20 @@ use common.ui.key_code.{
 }
 use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    SimpleWebLayoutHitIndex,
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
     simple_web_layout_hit_test_index,
     simple_web_layout_hit_test_index_node
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, attr_value}
+
+var _win_hit_cache_html: text = ""
+var _win_hit_cache_len: i64 = -1
+var _win_hit_cache_width: i32 = -1
+var _win_hit_cache_height: i32 = -1
+var _win_hit_cache_scroll_y: i32 = -1
+var _win_hit_cache_max_scroll: i32 = 0
+var _win_hit_cache_index: [SimpleWebLayoutHitIndex] = []
 
 class BrowserWindowState:
     url: text
@@ -197,21 +206,29 @@ pub fn browser_resolve_relative_url(base_url: text, href: text) -> text:
     ):
         return target
     if target.starts_with("#"):
-        val hash_idx = base_url.index_of("#")
+        val hash_idx = base_url.index_of("#") ?? -1
         val stem = if hash_idx >= 0: base_url.substring(0, hash_idx) else: base_url
         return stem + target
-    val scheme_sep = base_url.index_of("://")
+    val scheme_sep = base_url.index_of("://") ?? -1
     if scheme_sep < 0:
         return target
+    if target.starts_with("//"):
+        return base_url.substring(0, scheme_sep + 1) + target
     val after_scheme = scheme_sep + 3
-    val rel_slash = base_url.substring(after_scheme, base_url.byte_len()).index_of("/")
+    val rel_slash = base_url.substring(after_scheme, base_url.byte_len()).index_of("/") ?? -1
     val origin = if rel_slash >= 0:
         base_url.substring(0, after_scheme + rel_slash)
     else:
         base_url
+    if target.starts_with("?"):
+        val hash_idx = base_url.index_of("#") ?? -1
+        val no_hash = if hash_idx >= 0: base_url.substring(0, hash_idx) else: base_url
+        val q_idx = no_hash.index_of("?") ?? -1
+        val path_base = if q_idx >= 0: no_hash.substring(0, q_idx) else: no_hash
+        return path_base + target
     if target.starts_with("/"):
         return origin + target
-    val last_slash = base_url.last_index_of("/")
+    val last_slash = base_url.last_index_of("/") ?? -1
     val dir_base = if last_slash >= after_scheme:
         base_url.substring(0, last_slash + 1)
     else:
@@ -232,6 +249,104 @@ fn _collect_button_text(nodes: [HNode], child_index: HtmlChildIndex, node_i: i32
         c = child_index.next_sibling[c]
     out
 
+fn _hit_is_layout_element(node: HNode) -> bool:
+    (
+        node.tag != "#text" and node.tag != "style" and
+        node.tag != "script" and node.tag != "title" and
+        node.tag != "head" and node.tag != "meta" and
+        node.tag != "link" and node.tag != "base" and
+        not node.tag.starts_with("::")
+    )
+
+fn _hit_element_ordinal(
+    nodes: [HNode], child_index: HtmlChildIndex, parent: i32, current: i32
+) -> i32:
+    var c = child_index.first_child[parent]
+    var ordinal: i32 = 0
+    while c >= 0:
+        if c == current:
+            return ordinal
+        if _hit_is_layout_element(nodes[c]):
+            ordinal = ordinal + 1
+        c = child_index.next_sibling[c]
+    -1
+
+fn _hit_node_target_key(
+    nodes: [HNode], child_index: HtmlChildIndex, node_index: i32
+) -> text:
+    if node_index < 0 or node_index >= (nodes.len() as i32):
+        return ""
+    if nodes[node_index].id_attr != "":
+        return "id:" + nodes[node_index].id_attr
+    var body: i32 = node_index
+    var guard: i32 = 0
+    while body >= 0 and nodes[body].tag != "body" and guard < 256:
+        body = nodes[body].parent as i32
+        guard = guard + 1
+    if body < 0 or nodes[body].tag != "body":
+        return ""
+    if node_index == body:
+        return "path:"
+    var reversed: [i32] = []
+    var current: i32 = node_index
+    guard = 0
+    while current != body and current >= 0 and guard < 256:
+        val parent = nodes[current].parent as i32
+        if parent < 0:
+            return ""
+        val ordinal = _hit_element_ordinal(nodes, child_index, parent, current)
+        if ordinal < 0:
+            return ""
+        reversed.push(ordinal)
+        current = parent
+        guard = guard + 1
+    var path = "path:"
+    var part: i32 = (reversed.len() as i32) - 1
+    while part >= 0:
+        if part < (reversed.len() as i32) - 1:
+            path = path + "/"
+        path = path + reversed[part].to_text()
+        part = part - 1
+    path
+
+fn _hit_is_editable_input_node(nd: HNode) -> bool:
+    if nd.tag == "textarea":
+        return true
+    if nd.tag == "input":
+        val t = attr_value(nd.attrs_raw, "type").trim().lower()
+        return (
+            t != "hidden" and t != "button" and t != "submit" and
+            t != "reset" and t != "checkbox" and t != "radio" and
+            t != "file" and t != "image"
+        )
+    false
+
+fn _find_unique_text_input_descendant(
+    nodes: [HNode], child_index: HtmlChildIndex, container: i32
+) -> i32:
+    if container < 0 or container >= (nodes.len() as i32):
+        return -1
+    var stack: [i32] = [container]
+    var found: i32 = -1
+    var visited: i32 = 0
+    while stack.len() > 0 and visited < 64:
+        val cur = stack[stack.len() - 1]
+        stack.pop()
+        visited = visited + 1
+        var child = child_index.first_child[cur]
+        while child >= 0:
+            val cnd = nodes[child]
+            if _hit_is_editable_input_node(cnd):
+                if found >= 0:
+                    return -1
+                found = child
+            elif cnd.tag == "a" or cnd.tag == "button":
+                return -1
+            elif cnd.tag != "#text" and cnd.tag != "style" and cnd.tag != "script":
+                stack.push(child)
+            child = child_index.next_sibling[child]
+    found
+
 # reason: viewport dimensions and pointer coordinates matching simple_web_layout_hit_test_index
 # @allow(primitive_api)
 pub fn browser_hit_test_link_or_button(
@@ -239,32 +354,54 @@ pub fn browser_hit_test_link_or_button(
 ) -> BrowserHitTarget:
     if html == "" or width <= 0 or height <= 0:
         return BrowserHitTarget(kind: "", target_key: "", href: "", button_id: "", button_label: "", max_scroll_y: 0)
-    val layout_res = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
-        html, width, height, 0, scroll_y, browser_text_input_overlay_empty()
+    val html_len = html.byte_len()
+    val cache_hit = (
+        _win_hit_cache_index.len() > 0 and
+        _win_hit_cache_len == html_len and
+        _win_hit_cache_width == width and
+        _win_hit_cache_height == height and
+        _win_hit_cache_scroll_y == scroll_y and
+        _win_hit_cache_html == html
     )
-    val max_scroll = layout_res.max_scroll_y
-    val hit_key = simple_web_layout_hit_test_index(layout_res.hit_index, x, y)
-    val hit_node = simple_web_layout_hit_test_index_node(layout_res.hit_index, x, y)
-    val nodes = layout_res.hit_index.nodes
-    val child_index = layout_res.hit_index.child_index
+    if not cache_hit:
+        val layout_res = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+            html, width, height, 0, scroll_y, browser_text_input_overlay_empty()
+        )
+        _win_hit_cache_html = html
+        _win_hit_cache_len = html_len
+        _win_hit_cache_width = width
+        _win_hit_cache_height = height
+        _win_hit_cache_scroll_y = scroll_y
+        _win_hit_cache_max_scroll = layout_res.max_scroll_y
+        _win_hit_cache_index = [layout_res.hit_index]
+    val max_scroll = _win_hit_cache_max_scroll
+    if x < 0 or y < 0:
+        return BrowserHitTarget(kind: "", target_key: "", href: "", button_id: "", button_label: "", max_scroll_y: max_scroll)
+    val active_index = _win_hit_cache_index[0]
+    val hit_key = simple_web_layout_hit_test_index(active_index, x, y)
+    val hit_node = simple_web_layout_hit_test_index_node(active_index, x, y)
+    val nodes = active_index.nodes
+    val child_index = active_index.child_index
     var cur = hit_node
     while cur >= 0 and cur < (nodes.len() as i32):
         val nd = nodes[cur]
         if nd.tag == "a":
             val href = attr_value(nd.attrs_raw, "href").trim()
             if href != "":
+                val ancestor_key = _hit_node_target_key(nodes, child_index, cur)
                 return BrowserHitTarget(
                     kind: "link",
-                    target_key: hit_key,
+                    target_key: if ancestor_key != "": ancestor_key else: hit_key,
                     href: href,
                     button_id: nd.id_attr,
                     button_label: _collect_button_text(nodes, child_index, cur),
                     max_scroll_y: max_scroll
                 )
         elif nd.tag == "button":
+            val ancestor_key = _hit_node_target_key(nodes, child_index, cur)
             return BrowserHitTarget(
                 kind: "button",
-                target_key: hit_key,
+                target_key: if ancestor_key != "": ancestor_key else: hit_key,
                 href: "",
                 button_id: nd.id_attr,
                 button_label: _collect_button_text(nodes, child_index, cur),
@@ -272,17 +409,59 @@ pub fn browser_hit_test_link_or_button(
             )
         elif nd.tag == "input":
             val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
+            val ancestor_key = _hit_node_target_key(nodes, child_index, cur)
+            val resolved_key = if ancestor_key != "": ancestor_key else: hit_key
             if input_type == "button" or input_type == "submit" or input_type == "reset":
                 val label = attr_value(nd.attrs_raw, "value")
                 return BrowserHitTarget(
                     kind: "button",
-                    target_key: hit_key,
+                    target_key: resolved_key,
                     href: "",
                     button_id: nd.id_attr,
                     button_label: if label != "": label else: input_type,
                     max_scroll_y: max_scroll
                 )
+            elif input_type != "hidden":
+                val label = attr_value(nd.attrs_raw, "value")
+                return BrowserHitTarget(
+                    kind: "input",
+                    target_key: resolved_key,
+                    href: "",
+                    button_id: nd.id_attr,
+                    button_label: label,
+                    max_scroll_y: max_scroll
+                )
+        elif nd.tag == "textarea" or nd.tag == "select":
+            val ancestor_key = _hit_node_target_key(nodes, child_index, cur)
+            val resolved_key = if ancestor_key != "": ancestor_key else: hit_key
+            return BrowserHitTarget(
+                kind: if nd.tag == "select": "select" else: "input",
+                target_key: resolved_key,
+                href: "",
+                button_id: nd.id_attr,
+                button_label: _collect_button_text(nodes, child_index, cur),
+                max_scroll_y: max_scroll
+            )
         cur = nd.parent as i32
+    var probe = hit_node
+    var up: i32 = 0
+    while probe >= 0 and probe < (nodes.len() as i32) and up < 2:
+        val pnd = nodes[probe]
+        if pnd.tag != "body" and pnd.tag != "html" and pnd.tag != "form":
+            val child_input = _find_unique_text_input_descendant(nodes, child_index, probe)
+            if child_input >= 0:
+                val cnd = nodes[child_input]
+                val ckey = _hit_node_target_key(nodes, child_index, child_input)
+                return BrowserHitTarget(
+                    kind: "input",
+                    target_key: if ckey != "": ckey else: hit_key,
+                    href: "",
+                    button_id: cnd.id_attr,
+                    button_label: attr_value(cnd.attrs_raw, "value"),
+                    max_scroll_y: max_scroll
+                )
+        probe = pnd.parent as i32
+        up = up + 1
     BrowserHitTarget(
         kind: "",
         target_key: hit_key,
