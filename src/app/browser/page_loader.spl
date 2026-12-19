@@ -30,6 +30,8 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
 use app.browser.https_credential_guard.{RedirectDowngradeStatus, sanitize_redirect_headers}
 use std.common.string_core.{text_to_bytes}
+use std.common.text_bytes.{bytes_to_text}
+use std.common.encoding.utf8.{char_from_codepoint}
 use std.nogc_async_mut.io.env_ops.{env_get}
 
 pub val BROWSER_PAGE_HOME_URL: text = "simple://home"
@@ -222,15 +224,7 @@ fn _fetch_single_hop_page(
         )
     val body = match response.body_text():
         case Ok(t): t
-        case Err(msg):
-            return BrowserPageLoadResult(
-                status: BrowserPageLoadStatus.HttpError,
-                http_status_code: "{response.status}",
-                final_url: cur_url,
-                headers: response.headers,
-                body: "",
-                error: msg
-            )
+        case Err(_): _decode_html_bytes_lossy(response.body, response.headers)
     if body.trim().len() == 0:
         return BrowserPageLoadResult(
             status: BrowserPageLoadStatus.HttpError,
@@ -248,6 +242,68 @@ fn _fetch_single_hop_page(
         body: body,
         error: ""
     )
+
+fn _bytes_slice_to_text(bytes: [u8], start: i64, end_idx: i64) -> text:
+    var seg: [u8] = []
+    var i = start
+    while i < end_idx:
+        seg.push(bytes[i])
+        i = i + 1
+    bytes_to_text(seg)
+
+fn _decode_html_bytes_lossy(bytes: [u8], headers: text) -> text:
+    """Decode HTML responses whose declared/actual charset (e.g. ISO-8859-1 on
+    Google search forms) contains non-UTF-8 bytes so pages render instead of
+    failing closed with a UTF-8 error."""
+    val hdr_lo = headers.lower()
+    val use_latin1 = (
+        hdr_lo.contains("iso-8859-1") or
+        hdr_lo.contains("latin1") or
+        hdr_lo.contains("latin-1") or
+        hdr_lo.contains("windows-1252")
+    )
+    var chunks: [text] = []
+    var run_start: i64 = 0
+    val n = bytes.len()
+    var i: i64 = 0
+    while i < n:
+        val b = bytes[i].to_i64()
+        if b < 0x80:
+            i = i + 1
+            continue
+        if i > run_start:
+            chunks.push(_bytes_slice_to_text(bytes, run_start, i))
+        var adv: i64 = 0
+        if (b & 0xE0) == 0xC0 and i + 1 < n:
+            val b1 = bytes[i + 1].to_i64()
+            if (b1 & 0xC0) == 0x80 and b >= 0xC2:
+                adv = 2
+        elif (b & 0xF0) == 0xE0 and i + 2 < n:
+            val b1 = bytes[i + 1].to_i64()
+            val b2 = bytes[i + 2].to_i64()
+            if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80:
+                val cp = ((b & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+                if cp >= 0x800 and (cp < 0xD800 or cp > 0xDFFF):
+                    adv = 3
+        elif (b & 0xF8) == 0xF0 and i + 3 < n:
+            val b1 = bytes[i + 1].to_i64()
+            val b2 = bytes[i + 2].to_i64()
+            val b3 = bytes[i + 3].to_i64()
+            if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80:
+                val cp = ((b & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                if cp >= 0x10000 and cp <= 0x10FFFF:
+                    adv = 4
+        if adv > 0:
+            chunks.push(_bytes_slice_to_text(bytes, i, i + adv))
+            i = i + adv
+        else:
+            val rep_cp: i64 = if use_latin1 and b >= 0xA0: b else: 0xFFFD
+            chunks.push(char_from_codepoint(rep_cp))
+            i = i + 1
+        run_start = i
+    if n > run_start:
+        chunks.push(_bytes_slice_to_text(bytes, run_start, n))
+    chunks.join("")
 
 fn _fetch_page_with_redirects(url: text, request_headers: text) -> BrowserPageLoadResult:
     var cur_url = url

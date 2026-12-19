@@ -25,7 +25,7 @@ use std.io_runtime.{file_exists, file_write_bytes, mkdir_p}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use app.browser.browser_types.{
     BrowserBackendPreference, BrowserCoord, BrowserFlag,
-    BrowserLoadStatus, BrowserPortNumber,
+    BrowserFocusTarget, BrowserLoadStatus, BrowserPortNumber,
     BrowserScrollOffset, BrowserShellConfig, BrowserViewportExtent
 }
 use app.browser.interactive_shell.{BrowserShellSession}
@@ -359,9 +359,17 @@ fn _cmd_get(cmd: AgentStepCommand, key: text) -> text:
         i = i + 1
     ""
 
+fn _normalize_selector_id(selector: text) -> text:
+    var norm = selector.trim()
+    if norm.starts_with("browser:session#"):
+        norm = norm.slice(16, norm.byte_len())
+    if norm.starts_with("#"):
+        norm = norm.slice(1, norm.byte_len())
+    norm
+
 fn _find_dom_element_by_selector(node: BeDomNode, selector: text) -> BeDomNode?:
     val clean = selector.trim()
-    val norm = if clean.starts_with("#"): clean.slice(1, clean.byte_len()) else: clean
+    val norm = _normalize_selector_id(clean)
     if norm == "":
         return None
     if node.node_id > 0:
@@ -371,6 +379,10 @@ fn _find_dom_element_by_selector(node: BeDomNode, selector: text) -> BeDomNode?:
             return Some(node)
         if node.tag_name == "button" and be_dom_get_text_content(node).trim() == norm:
             return Some(node)
+        if node.tag_name == "input":
+            val val_txt = be_dom_get_attr(node, "value").trim()
+            if val_txt == norm:
+                return Some(node)
     for child in node.children:
         if val Some(found) = _find_dom_element_by_selector(child, clean):
             return Some(found)
@@ -387,15 +399,33 @@ fn _find_first_form_action(node: BeDomNode) -> text:
             return sub
     ""
 
+fn _ui_node_matches_dom_id(node: UiAccessNode, norm_id: text) -> bool:
+    for prop in node.props:
+        if (
+            prop.key == "id" or prop.key == "dom_id" or
+            prop.key == "html_id" or prop.key == "name" or
+            prop.key == "accessible_name"
+        ) and prop.value.trim() == norm_id:
+            return true
+    false
+
 fn _find_ui_node_for_selector(nodes: [UiAccessNode], dom: BeDomNode, selector: text) -> UiAccessNode?:
     val clean = selector.trim()
+    val norm = _normalize_selector_id(clean)
+    val prefixed = if norm != "": "browser:session#" + norm else: ""
     for n in nodes:
-        if n.canonical_id == clean or n.widget_id == clean or n.text_value == clean:
+        if (
+            n.canonical_id == clean or n.canonical_id == norm or
+            (prefixed != "" and (n.canonical_id == prefixed or n.widget_id == prefixed)) or
+            n.widget_id == clean or n.widget_id == norm or
+            n.text_value == clean or n.text_value == norm or
+            (norm != "" and _ui_node_matches_dom_id(n, norm))
+        ):
             return Some(n)
     if val Some(dom_node) = _find_dom_element_by_selector(dom, clean):
         val needle = "_" + dom_node.node_id.to_text()
         for n in nodes:
-            if n.widget_id.ends_with(needle):
+            if n.widget_id.ends_with(needle) or n.canonical_id.ends_with(needle):
                 return Some(n)
     None
 
@@ -426,6 +456,9 @@ fn _commit_fixture_url(
         val out = s.controller.navigate_to(raw_url)
         if out.accepted == BrowserFlag.Off:
             return (s, Err(out.message))
+        if out.rendered == BrowserFlag.Off or s.controller.load_status != BrowserLoadStatus.Committed:
+            val detail = if out.message != "": out.message else: "navigation did not commit"
+            return (s, Err("navigation did not commit for '{raw_url}': {detail}"))
         s.scroll_y = BrowserScrollOffset(value: 0)
         s.refresh_page_view()
         return (s, Ok(BrowserFlag.On))
@@ -623,8 +656,7 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
             val snap = shell.controller.session.ui_access_snapshot()
             var applied = false
             if t == "address":
-                val _ = shell.controller.replace_address_text(txt)
-                applied = true
+                applied = shell.controller.replace_address_text(txt) == BrowserFlag.On
             elif t == "find":
                 shell.tabs_find.set_find_query(txt, shell.page_html)
                 find_matches = shell.tabs_find.find_bar.total_matches.value.to_i64()
@@ -663,11 +695,15 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
             if key_l == "enter":
                 submit_count = submit_count + 1
                 var navigated = false
-                if t == "address":
+                if t == "address" or (_cmd_get(cmd, "target") == "" and shell.controller.address_focused == BrowserFocusTarget.AddressInput):
                     val target_u = shell.controller.current_display_address()
-                    val (next_shell, _) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+                    val (next_shell, addr_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
                     shell = next_shell
-                    navigated = true
+                    match addr_res:
+                        Ok(_): navigated = true
+                        Err(e):
+                            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: e))
+                            return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
                 else:
                     val action_base = _find_first_form_action(shell.controller.session.current_dom)
                     if action_base != "":
@@ -729,14 +765,23 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
             if not clicked:
                 val snap = shell.controller.session.ui_access_snapshot()
                 if val Some(node) = _find_ui_node_for_selector(snap.nodes, shell.controller.session.current_dom, t):
-                    val act_res = shell.ui_access_act(WinTextActionRequest(
-                        target_id: node.canonical_id,
-                        action: "click",
-                        text_value: "",
-                        x: 0,
-                        y: 0
-                    ))
-                    clicked = act_res.ok
+                    if node.kind == "textfield":
+                        active_target = t
+                        if val Some(dnode) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                            val _ = shell.controller.session.set_dom_text_input_route(
+                                DomNodeRoute(generation: shell.controller.session.document_generation(), node_id: dnode.node_id),
+                                be_dom_get_attr(dnode, "value")
+                            )
+                        clicked = true
+                    else:
+                        val act_res = shell.ui_access_act(WinTextActionRequest(
+                            target_id: node.canonical_id,
+                            action: "click",
+                            text_value: "",
+                            x: 0,
+                            y: 0
+                        ))
+                        clicked = act_res.ok
             if not clicked:
                 traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "click target not found: {t}"))
                 return _report_error(opts, "PRODUCT_FAIL", "click target not found: {t}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)

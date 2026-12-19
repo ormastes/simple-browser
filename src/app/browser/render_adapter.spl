@@ -21,7 +21,7 @@ use app.ui.render.css.{css_for_components}
 use app.browser.render_lane.{browser_render_html_to_pixel_array, browser_render_html_frame,
     browser_render_html_frame_at_scroll, browser_render_html_frame_via_at_scroll,
     browser_render_html_frame_via_at_scroll_with_images,
-    BrowserVulkanFrame, BROWSER_RENDER_LANE_LIVE,
+    BrowserVulkanFrame, BROWSER_RENDER_LANE_LIVE, BROWSER_RENDER_LANE_BLINK,
     BROWSER_RENDER_LANE_VULKAN, BROWSER_RENDER_LANE_DIRECTX}
 use app.browser.render_lane.{browser_render_lane_selected, browser_render_lane_for_backend}
 use std.io_runtime.{env_get, file_write_bytes}
@@ -49,6 +49,7 @@ use std.gc_async_mut.web.browser_session_url.{normalize_network_navigation_url}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_current_media_preferences
 }
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 
 val SIMPLE_BROWSER_HOME_URL: text = "simple://home"
 val SIMPLE_BROWSER_TITLE: text = "Simple Browser"
@@ -302,11 +303,11 @@ pub fn browser_engine_frame_at_scroll(url: text, width: i32, height: i32, scroll
     browser_render_html_frame_at_scroll(html, width, height, scroll_y)
 
 pub fn browser_document_needs_session(html: text) -> bool:
-    """True when the document carries <script> or CSS @keyframes content, so
-    the render must route through BrowserSession (script execution + the
-    session-owned monotonic animation clock) instead of the static lane."""
+    """True when the document carries <script>, @keyframes, <img>, or <link>,
+    so subresources (stylesheets, HTTP/data: images) and scripts route through
+    BrowserSession instead of the static image-less lane."""
     val lo = html.lower()
-    lo.contains("<script") or lo.contains("@keyframes")
+    lo.contains("<script") or lo.contains("@keyframes") or lo.contains("<img") or lo.contains("<link")
 
 # reason: mirrors sibling browser_session_pixels_at_time(url, html, width, height, time_ms) viewport API
 # @allow(primitive_api)
@@ -323,7 +324,7 @@ pub fn browser_session_frame_at_time_and_scroll(
             if time_ms > 0:
                 val _ = session.advance_time(time_ms)
             val lane = browser_render_lane_selected()
-            if (lane == BROWSER_RENDER_LANE_VULKAN or lane == BROWSER_RENDER_LANE_DIRECTX) and not html.lower().contains("@keyframes"):
+            if (lane == BROWSER_RENDER_LANE_VULKAN or lane == BROWSER_RENDER_LANE_DIRECTX or (scroll_y != 0 and lane != BROWSER_RENDER_LANE_BLINK)) and not html.lower().contains("@keyframes"):
                 val post_html = session.render_html_document()
                 val post_images = session.render_image_resources(post_html, 1)
                 return browser_render_html_frame_via_at_scroll_with_images(
@@ -514,11 +515,20 @@ pub fn browser_render_session_document_with_backend(
     scroll: BrowserScrollOffset,
     pref: BrowserBackendPreference
 ) -> BrowserRenderFrameBuffer:
+    browser_render_session_document_with_backend_images(
+        html, extent, scroll, pref, []
+    )
+
+pub fn browser_render_session_document_with_backend_images(
+    html: text,
+    extent: BrowserViewportExtent,
+    scroll: BrowserScrollOffset,
+    pref: BrowserBackendPreference,
+    images: [SimpleOsHostGpuImageResource]
+) -> BrowserRenderFrameBuffer:
     """Render the document a live BrowserSession already owns (its
-    `render_html_document()`: post-script DOM plus loaded stylesheets) at
-    `scroll`. It never opens a second throwaway session for a scripted page
-    (`browser_session_pixels_at_time`): that path re-fetches every
-    subresource per repaint and cannot scroll. Sandbox gates are kept."""
+    `render_html_document()`: post-script DOM plus loaded stylesheets and
+    decoded `images`) at `scroll`. Sandbox gates are kept."""
     val w = extent.width.value
     val h = extent.height.value
     val scroll_y = scroll.value
@@ -548,7 +558,9 @@ pub fn browser_render_session_document_with_backend(
                     pixels: [], backend: "refused", reason: "sandbox worker failed"
                 )
     val lane = browser_render_lane_for_backend(pref)
-    val frame = browser_render_html_frame_via_at_scroll(lane, html, w, h, scroll_y)
+    val frame = browser_render_html_frame_via_at_scroll_with_images(
+        lane, html, w, h, scroll_y, -1, images
+    )
     BrowserRenderFrameBuffer(
         width: extent.width,
         height: extent.height,
