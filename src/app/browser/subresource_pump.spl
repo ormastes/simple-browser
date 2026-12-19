@@ -157,10 +157,9 @@ pub fn browser_drain_subresources(session: BrowserSession) -> BrowserSession:
     val remote_scripts = browser_remote_scripts_enabled()
     var serviced: i64 = 0
     while serviced < BROWSER_SUBRESOURCE_PUMP_LIMIT:
-        val next = s.take_pending_request()
-        if next.is_none():
-            break
-        val request = next.unwrap()
+        val request = match s.take_pending_request():
+            Some(req): req
+            None: break
         serviced = serviced + 1
         if not browser_subresource_admitted(request.kind, remote_scripts):
             val _ = s.commit_network_response(

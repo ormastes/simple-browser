@@ -21,6 +21,7 @@ use common.ui.access.{
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.color.{rgba}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts, studio_resolve_multiscript_fonts,
@@ -89,10 +90,11 @@ use app.browser.render_lane.{
 }
 use app.browser.render_adapter.{
     browser_viewport, browser_dump_png_if_requested,
-    browser_render_session_document_with_backend
+    browser_render_session_document_with_backend,
+    browser_render_session_document_with_backend_images
 }
 use app.browser.window_state.{
-    browser_hit_test_link_or_button, browser_resolve_relative_url
+    BrowserHitTarget, browser_hit_test_link_or_button, browser_resolve_relative_url
 }
 use common.image.png_encode.{encode_argb_to_png, encode_argb_to_png_rgb}
 use common.json.value.{
@@ -278,7 +280,7 @@ pub fn browser_compute_studio_chrome_layout(
     val btn_w: i32 = if hidpi: 44 else: 36
     val btn_h: i32 = if toolbar_h > 8: toolbar_h - 8 else: toolbar_h
     val btn_y: i32 = tab_bar_h + (toolbar_h - btn_h) / 2
-    val badge_w: i32 = if hidpi: 88 else: 76
+    val badge_w: i32 = if hidpi: 136 else: 120
     val go_w: i32 = if hidpi: 54 else: 46
 
     val nav3_w = btn_w * 3 + gap * 3
@@ -626,9 +628,17 @@ fn _paint_address_field_onto_engine2d(
             val c = _shell_byte_offset_to_cp(summary.address_draft, controller.address_cursor.value.to_i64())
             (c, c)
         else:
-            (total_cp, total_cp)
+            (0, 0)
+        val display_addr = if is_focused or summary.address_draft == "":
+            summary.address_draft
+        else:
+            val inner_max_w = addr.width.value.to_i64() - 24
+            if inner_max_w > 16:
+                studio_elide_multiscript_text(summary.address_draft, fonts, 13, inner_max_w)
+            else:
+                summary.address_draft
         val addr_state = StudioTextFieldState(
-            text: summary.address_draft,
+            text: display_addr,
             cursor_cp: cur_cp,
             sel_anchor_cp: anc_cp,
             scroll_x_px: 0,
@@ -1438,6 +1448,19 @@ impl BrowserShellCompositor:
         hovered: BrowserChromeTargetKind,
         hovered_tab: BrowserTabIndex
     ) -> BrowserRenderFrameBuffer:
+        self.composite_frame_studio_with_images(
+            controller, tabs_find, page_html, [], scroll_y, hovered, hovered_tab
+        )
+
+    me composite_frame_studio_with_images(
+        controller: BrowserNavigationController,
+        tabs_find: BrowserTabAndFindState,
+        page_html: text,
+        page_images: [SimpleOsHostGpuImageResource],
+        scroll_y: BrowserScrollOffset,
+        hovered: BrowserChromeTargetKind,
+        hovered_tab: BrowserTabIndex
+    ) -> BrowserRenderFrameBuffer:
         """Composite Studio Pure-Simple chrome + rendered web content via Engine2D
         (Vulkan GPU or CPU Software), returning pixels and honest 4-tier provenance."""
         val w = self.surface_extent.width.value
@@ -1676,11 +1699,12 @@ impl BrowserShellCompositor:
                     case BrowserBackendPreference.Auto: BrowserBackendPreference.Vulkan
                     case BrowserBackendPreference.DirectX: BrowserBackendPreference.DirectX
                     case BrowserBackendPreference.Cpu: BrowserBackendPreference.Cpu
-                val strip_frame = browser_render_session_document_with_backend(
+                val strip_frame = browser_render_session_document_with_backend_images(
                     page_html,
                     strip_extent,
                     BrowserScrollOffset(value: strip_origin_y),
-                    content_pref
+                    content_pref,
+                    page_images
                 )
                 content_backend_used = strip_frame.backend
                 if strip_frame.pixels.len() == (cr.width.value.to_i64() * strip_h.to_i64()):
@@ -1910,6 +1934,7 @@ pub class BrowserShellSession:
     should_close: BrowserFlag
     pending_window_action: text
     page_html: text
+    page_images: [SimpleOsHostGpuImageResource]
     ui_access_port: BrowserPortNumber
     last_tabbar_click_us: i64
     last_tabbar_click_x: i32
@@ -1917,9 +1942,12 @@ pub class BrowserShellSession:
     cached_page_doc_gen: i64
     cached_page_ui_rev: i64
     cached_page_style_rev: i64
+    cached_page_dom_rev: i64
+    cached_page_res_rev: i64
     loaded_doc_gen: i64
     loaded_ui_rev: i64
     loaded_style_rev: i64
+    loaded_dom_rev: i64
 
 impl BrowserShellSession:
     static fn create_headless(config: BrowserShellConfig, extent: BrowserViewportExtent) -> Result<BrowserShellSession, text>:
@@ -1955,6 +1983,7 @@ impl BrowserShellSession:
             should_close: BrowserFlag.Off,
             pending_window_action: "",
             page_html: BROWSER_HOME_HTML,
+            page_images: [],
             ui_access_port: config.ui_access_port,
             last_tabbar_click_us: 0,
             last_tabbar_click_x: 0,
@@ -1962,9 +1991,12 @@ impl BrowserShellSession:
             cached_page_doc_gen: -1,
             cached_page_ui_rev: -1,
             cached_page_style_rev: -1,
+            cached_page_dom_rev: -1,
+            cached_page_res_rev: -1,
             loaded_doc_gen: -1,
             loaded_ui_rev: -1,
-            loaded_style_rev: -1
+            loaded_style_rev: -1,
+            loaded_dom_rev: -1
         )
         session._refresh_page_html()
         Ok(session)
@@ -2002,6 +2034,7 @@ impl BrowserShellSession:
             should_close: BrowserFlag.Off,
             pending_window_action: "",
             page_html: BROWSER_HOME_HTML,
+            page_images: [],
             ui_access_port: config.ui_access_port,
             last_tabbar_click_us: 0,
             last_tabbar_click_x: 0,
@@ -2009,9 +2042,12 @@ impl BrowserShellSession:
             cached_page_doc_gen: -1,
             cached_page_ui_rev: -1,
             cached_page_style_rev: -1,
+            cached_page_dom_rev: -1,
+            cached_page_res_rev: -1,
             loaded_doc_gen: -1,
             loaded_ui_rev: -1,
-            loaded_style_rev: -1
+            loaded_style_rev: -1,
+            loaded_dom_rev: -1
         )
         session._refresh_page_html()
         Ok(session)
@@ -2163,7 +2199,10 @@ impl BrowserShellSession:
             self.page_html = browser_error_page_html(
                 self.controller.current_display_address(), self.controller.last_error
             )
+            self.page_images = []
             self.cached_page_doc_gen = -1
+            self.cached_page_dom_rev = -1
+            self.cached_page_res_rev = -1
             self.max_scroll_y = BrowserScrollOffset(value: 0)
             self.scroll_y = BrowserScrollOffset(value: 0)
             simple_web_layout_engine2d_active_overlay_set(browser_text_input_overlay_empty())
@@ -2176,40 +2215,55 @@ impl BrowserShellSession:
                 self.tabs_find.recompute_matches(self.page_html)
             return
         # Paint what the live session holds (post-script DOM, loaded external
-        # stylesheets, edited form values). Even when scripts are disabled on
-        # large pages, any DOM mutation (e.g. typing in a search input or
-        # textarea) advances ui_access_revision, so we re-serialize live DOM
-        # edits and cache the serialized HTML across pure hover/scroll frames.
+        # stylesheets, decoded images, edited form values). Track dom_revision and
+        # resource_revision in addition to ui_access_revision so text edits and
+        # subresource image commits always re-serialize even when scripts are off.
         val doc_gen = self.controller.session.document_generation().value
         val revs = self.controller.session.render_revisions()
+        val dom_rev = self.controller.session.dom_revision
+        val res_rev = revs.resource_revision
         if self.loaded_doc_gen != doc_gen:
             self.loaded_doc_gen = doc_gen
             self.loaded_ui_rev = revs.document_revision
             self.loaded_style_rev = revs.style_revision
+            self.loaded_dom_rev = dom_rev
             self.cached_page_doc_gen = -1
         if self.controller.session.source_html == "":
             self.page_html = BROWSER_HOME_HTML
+            self.page_images = []
             self.cached_page_doc_gen = doc_gen
             self.cached_page_ui_rev = revs.document_revision
             self.cached_page_style_rev = revs.style_revision
+            self.cached_page_dom_rev = dom_rev
+            self.cached_page_res_rev = res_rev
         elif (
             self.cached_page_doc_gen != doc_gen or
             self.cached_page_ui_rev != revs.document_revision or
             self.cached_page_style_rev != revs.style_revision or
+            self.cached_page_dom_rev != dom_rev or
+            self.cached_page_res_rev != res_rev or
             self.page_html == ""
         ):
             val dom_mutated = (
                 self.controller.session.runtime_enabled or
+                dom_rev != self.loaded_dom_rev or
                 revs.document_revision != self.loaded_ui_rev or
-                revs.style_revision != self.loaded_style_rev
+                revs.style_revision != self.loaded_style_rev or
+                self.controller.session.image_resources.len() > 0 or
+                self.controller.session.admitted_image_sources.len() > 0 or
+                self.controller.session.current_style_html != ""
             )
-            self.page_html = if dom_mutated:
-                self.controller.session.render_html_document()
+            if dom_mutated:
+                self.page_html = self.controller.session.render_html_document()
+                self.page_images = self.controller.session.render_image_resources(self.page_html, 1)
             else:
-                self.controller.session.source_html
+                self.page_html = self.controller.session.source_html
+                self.page_images = []
             self.cached_page_doc_gen = doc_gen
             self.cached_page_ui_rev = revs.document_revision
             self.cached_page_style_rev = revs.style_revision
+            self.cached_page_dom_rev = dom_rev
+            self.cached_page_res_rev = res_rev
         self._sync_active_text_overlay()
         val layout = if self.compositor.initialized == BrowserFlag.On:
             self.compositor.last_layout
@@ -2478,8 +2532,8 @@ impl BrowserShellSession:
                             else:
                                 self.compositor.mark_chrome_dirty()
                             return BrowserFlag.On
-                    if dom_hit.target_key != "":
-                        return self._activate_page_target(dom_hit.target_key)
+                    if dom_hit.target_key != "" or dom_hit.kind == "button" or dom_hit.kind == "input":
+                        return self._activate_page_hit(dom_hit)
                 if self.controller.session.focused_dom_route().is_some():
                     self.controller.session.clear_dom_focus()
                     return self._after_page_interaction()
@@ -2559,6 +2613,91 @@ impl BrowserShellSession:
                 return node.tag_name == "textarea"
         false
 
+    me _dom_text_field_submits_on_enter(field: DomNodeRoute) -> bool:
+        val idx = match self.controller.session.dom_identity_index:
+            Some(v): v
+            None: return false
+        val node = match be_dom_node_for_route(self.controller.session.current_dom, idx, field):
+            Some(n): n
+            None: return false
+        if node.tag_name != "textarea":
+            return true
+        val rows_raw = be_dom_get_attr(node, "rows").trim()
+        if rows_raw != "":
+            val rows_n = rows_raw.to_int() ?? 0
+            if rows_n > 1:
+                return false
+            if rows_n == 1:
+                return true
+        val name_lo = be_dom_get_attr(node, "name").trim().lower()
+        val role_lo = be_dom_get_attr(node, "role").trim().lower()
+        if name_lo == "q" or role_lo == "combobox":
+            return true
+        if val Some(form_route) = be_dom_form_owner_route(idx, field):
+            if val Some(form_node) = be_dom_node_for_route(self.controller.session.current_dom, idx, form_route):
+                val action_lo = be_dom_get_attr(form_node, "action").trim().lower()
+                val form_role_lo = be_dom_get_attr(form_node, "role").trim().lower()
+                if action_lo.contains("/search") or form_role_lo == "search":
+                    return true
+        false
+
+    me _is_submit_control_route(route: DomNodeRoute) -> bool:
+        if val Some(idx) = self.controller.session.dom_identity_index:
+            if val Some(node) = be_dom_node_for_route(self.controller.session.current_dom, idx, route):
+                if node.tag_name == "button":
+                    val bt = be_dom_get_attr(node, "type").trim().lower()
+                    return bt == "" or bt == "submit"
+                if node.tag_name == "input":
+                    return be_dom_get_attr(node, "type").trim().lower() == "submit"
+        false
+
+    me _find_fallback_dom_route_for_hit(dom_hit: BrowserHitTarget) -> DomNodeRoute?:
+        val generation = self.controller.session.document_generation()
+        if dom_hit.target_key != "":
+            if val Ok(route) = self.controller.session.route_for_layout_target_key(dom_hit.target_key, generation):
+                return Some(route)
+        if dom_hit.button_id != "":
+            if val Ok(route) = self.controller.session.route_for_layout_target_key("id:" + dom_hit.button_id, generation):
+                return Some(route)
+        val want_label = dom_hit.button_label.trim()
+        var first_text_input: DomNodeRoute? = None
+        var stack: [BeDomNode] = [self.controller.session.current_dom]
+        while stack.len() > 0:
+            val node = stack[stack.len() - 1]
+            stack.pop()
+            if node.node_id > 0:
+                val cand = DomNodeRoute(generation: generation, node_id: node.node_id)
+                if dom_hit.kind == "button":
+                    if node.tag_name == "button":
+                        val btxt = be_dom_get_text_content(node).trim()
+                        if want_label != "" and btxt == want_label:
+                            return Some(cand)
+                    elif node.tag_name == "input":
+                        val itype = be_dom_get_attr(node, "type").trim().lower()
+                        if itype == "submit" or itype == "button" or itype == "reset":
+                            val ival = be_dom_get_attr(node, "value").trim()
+                            if want_label != "" and (ival == want_label or itype == want_label):
+                                return Some(cand)
+                elif dom_hit.kind == "input":
+                    if node.tag_name == "input":
+                        val itype = be_dom_get_attr(node, "type").trim().lower()
+                        if itype != "hidden" and itype != "button" and itype != "submit" and itype != "reset" and itype != "checkbox" and itype != "radio":
+                            val ival = be_dom_get_attr(node, "value").trim()
+                            if want_label != "" and ival == want_label:
+                                return Some(cand)
+                            if first_text_input.is_none():
+                                first_text_input = Some(cand)
+                    elif node.tag_name == "textarea":
+                        if first_text_input.is_none():
+                            first_text_input = Some(cand)
+            var ci: i64 = (node.children.len() as i64) - 1
+            while ci >= 0:
+                stack.push(node.children[ci])
+                ci = ci - 1
+        if dom_hit.kind == "input":
+            return first_text_input
+        None
+
     me _submit_enclosing_form_fallback(field: DomNodeRoute) -> bool:
         val idx = match self.controller.session.dom_identity_index:
             Some(v): v
@@ -2566,13 +2705,17 @@ impl BrowserShellSession:
         val form_route = match be_dom_form_owner_route(idx, field):
             Some(r): r
             None: return false
-        val submit = be_dom_implicit_submit_route_result(
-            self.controller.session.current_dom, idx, form_route
-        )
-        if val Some(submitter) = submit.default_submitter_route:
-            val _ = self.controller.session.dispatch_dom_event_route(submitter, "click", true, true)
-            if self.controller.session.is_loading:
-                return true
+        val clicked_submitter = self._is_submit_control_route(field)
+        var activated_submitter: DomNodeRoute? = if clicked_submitter: Some(field) else: None
+        if not clicked_submitter:
+            val submit = be_dom_implicit_submit_route_result(
+                self.controller.session.current_dom, idx, form_route
+            )
+            if val Some(submitter) = submit.default_submitter_route:
+                activated_submitter = Some(submitter)
+                val _ = self.controller.session.dispatch_dom_event_route(submitter, "click", true, true)
+                if self.controller.session.is_loading:
+                    return true
         val form_node = match be_dom_node_for_route(self.controller.session.current_dom, idx, form_route):
             Some(n): n
             None: return false
@@ -2588,6 +2731,9 @@ impl BrowserShellSession:
             browser_resolve_relative_url(base_url, raw_action)
         else:
             base_url
+        val sub_id = match activated_submitter:
+            Some(sr): sr.node_id
+            None: -1
         var pairs: [text] = []
         var stack: [BeDomNode] = [form_node]
         while stack.len() > 0:
@@ -2597,7 +2743,8 @@ impl BrowserShellSession:
                 val name = be_dom_get_attr(cur_node, "name").trim()
                 if name != "":
                     val itype = be_dom_get_attr(cur_node, "type").trim().lower()
-                    if itype != "button" and itype != "reset" and itype != "file" and itype != "image" and itype != "submit":
+                    val is_clicked_sub = (itype == "submit" and cur_node.node_id == sub_id)
+                    if is_clicked_sub or (itype != "button" and itype != "reset" and itype != "file" and itype != "image" and itype != "submit"):
                         if (itype != "checkbox" and itype != "radio") or be_dom_has_attr(cur_node, "checked"):
                             val value = be_dom_get_attr(cur_node, "value")
                             pairs.push(_shell_url_form_encode(name) + "=" + _shell_url_form_encode(value))
@@ -2629,19 +2776,27 @@ impl BrowserShellSession:
         self.compositor.mark_page_dirty()
         BrowserFlag.On
 
-    me _activate_page_target(target_key: text) -> BrowserFlag:
-        """Primary click on the page element behind a layout hit key, through
+    me _activate_page_hit(dom_hit: BrowserHitTarget) -> BrowserFlag:
+        """Primary click on the page element behind a layout hit, through
         the live session: focuses a form field, toggles a checkbox, runs the
         element's click handlers and submits its form."""
         self.controller.address_focused = BrowserFocusTarget.Page
-        val generation = self.controller.session.document_generation()
-        match self.controller.session.route_for_layout_target_key(target_key, generation):
-            Ok(route):
+        match self._find_fallback_dom_route_for_hit(dom_hit):
+            Some(route):
                 val _ = self.controller.session.dispatch_dom_primary_pointer_down(route)
                 val _ = self.controller.session.dispatch_dom_primary_pointer_up(route, false, true)
-            Err(_):
+                if not self.controller.session.is_loading and self._is_submit_control_route(route):
+                    val _ = self._submit_enclosing_form_fallback(route)
+            None:
                 self.controller.session.clear_dom_focus()
         self._after_page_interaction()
+
+    me _activate_page_target(target_key: text) -> BrowserFlag:
+        """Primary click on the page element behind a layout hit key."""
+        self._activate_page_hit(BrowserHitTarget(
+            kind: "", target_key: target_key, href: "",
+            button_id: "", button_label: "", max_scroll_y: 0
+        ))
 
     me _focused_page_text_field() -> DomNodeRoute?:
         """Route of the focused page text control (input/textarea), if any."""
@@ -2865,7 +3020,7 @@ impl BrowserShellSession:
                     Some(field), canon, true, shift
                 )
                 if canon == CANON_ENTER and not shift and not self.controller.session.is_loading:
-                    if self._dom_text_field_is_textarea(field):
+                    if self._dom_text_field_submits_on_enter(field):
                         val _ = self._submit_enclosing_form_fallback(field)
             return self._after_page_interaction()
 
@@ -3005,10 +3160,11 @@ impl BrowserShellSession:
 
     me render_current_frame() -> BrowserRenderFrameBuffer:
         val was_page_dirty = self.compositor.page_dirty
-        val frame = self.compositor.composite_frame_studio(
+        val frame = self.compositor.composite_frame_studio_with_images(
             self.controller,
             self.tabs_find,
             self.page_html,
+            self.page_images,
             self.scroll_y,
             self.hovered_target,
             self.hovered_tab_index
