@@ -36,11 +36,12 @@
 # second place to edit and nothing to un-delete.
 
 use std.io_runtime.{env_get}
+use std.gc_async_mut.env.platform.{is_windows}
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{
-    browser_upload_vulkan_pixels
+    browser_upload_vulkan_pixels,
+    browser_upload_directx_pixels
 }
 use std.blink.lane.html_pixels.{blink_render_html_to_pixel_array}
-use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
     simple_web_layout_render_html_pixels_engine2d_at_scroll,
     simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images,
@@ -90,6 +91,13 @@ pub fn browser_render_lane_selected() -> text:
     val requested = env_get(BROWSER_RENDER_LANE_ENV)
     if browser_render_lane_is_known(requested):
         requested
+    else:
+        BROWSER_RENDER_LANE_DEFAULT
+
+pub fn browser_render_lane_platform_default() -> text:
+    """Host-appropriate default lane: DirectX on Windows, BROWSER_RENDER_LANE_DEFAULT elsewhere."""
+    if is_windows():
+        BROWSER_RENDER_LANE_DIRECTX
     else:
         BROWSER_RENDER_LANE_DEFAULT
 
@@ -165,15 +173,20 @@ pub val BROWSER_GPU_TIER_GPU_READBACK: text = "gpu_paint_diag_readback"
 pub val BROWSER_GPU_TIER_GPU_DIRECT: text = "gpu_paint_direct_present"
 
 pub fn browser_vulkan_is_hardware_device_name(device_name: text) -> BrowserFlag:
-    """Reject empty names and known software Vulkan ICDs (llvmpipe/lavapipe/swiftshader)."""
+    """Reject empty names and known software ICDs/adapters (llvmpipe/lavapipe/swiftshader/WARP)."""
     val clean = device_name.trim().lower()
     if clean == "":
         return BrowserFlag.Off
     if (clean.contains("llvmpipe") or clean.contains("lavapipe") or
         clean.contains("swiftshader") or clean.contains("software") or
-        clean.contains("virgl-sw") or clean == "cpu"):
+        clean.contains("virgl-sw") or clean.contains("microsoft basic render driver") or
+        clean.contains("microsoft basic display") or clean.contains("warp") or clean == "cpu"):
         return BrowserFlag.Off
     BrowserFlag.On
+
+pub fn browser_directx_is_hardware_device_name(device_name: text) -> BrowserFlag:
+    """Reject empty names and software DirectX WARP adapters."""
+    browser_vulkan_is_hardware_device_name(device_name)
 
 pub fn browser_classify_vulkan_tier(
     paint_on_gpu: BrowserFlag,
@@ -259,21 +272,17 @@ fn _browser_render_html_vulkan_impl(
     _browser_vulkan_present_pixels(gpu.pixels, width, height)
 
 fn _browser_directx_present_pixels(page: [u32], width: i32, height: i32) -> BrowserVulkanFrame:
-    match Engine2D.create_requested_backend(width, height, "directx"):
-        Ok(created):
-            var eng = created
-            eng.draw_image(0, 0, width, height, page)
-            val rb = eng.read_pixels_with_source()
-            eng.shutdown()
-            if rb.source != "device_readback":
-                return BrowserVulkanFrame(
-                    pixels: page, backend: "software",
-                    reason: "readback source was '{rb.source}', not device_readback")
-            BrowserVulkanFrame(pixels: rb.pixels, backend: "directx", reason: "")
+    match browser_upload_directx_pixels(page, width, height):
         Err(reason):
             BrowserVulkanFrame(
                 pixels: page, backend: "software",
                 reason: "directx unavailable: {reason}")
+        Ok(readback):
+            if readback.source != "device_readback" or readback.pixels.len() != (width.to_i64() * height.to_i64()):
+                return BrowserVulkanFrame(
+                    pixels: page, backend: "software",
+                    reason: "readback source was '{readback.source}' (len={readback.pixels.len()}), not device_readback")
+            BrowserVulkanFrame(pixels: readback.pixels, backend: "directx", reason: "")
 
 # reason: DirectX browser render wrapper mirrors sibling Vulkan width/height i32 API.
 @allow(primitive_api)

@@ -1,0 +1,136 @@
+# DirectX lane, hardware/WARP classification, and coordinator telemetry spec.
+# @cover src/app/browser/render_lane.spl
+# @cover src/app/browser/live_runtime_coordinator.spl
+
+use std.spec.*
+use std.gc_async_mut.env.platform.{is_windows}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserFlag, BrowserPixelSize, BrowserViewportExtent
+}
+use app.browser.render_lane.{
+    BROWSER_RENDER_LANE_DIRECTX,
+    BROWSER_RENDER_LANE_DEFAULT,
+    BROWSER_RENDER_LANE_VULKAN,
+    BROWSER_GPU_TIER_SOFTWARE,
+    BROWSER_GPU_TIER_CPU_UPLOAD,
+    BROWSER_GPU_TIER_GPU_READBACK,
+    BROWSER_GPU_TIER_GPU_DIRECT,
+    browser_render_lane_is_known,
+    browser_render_lane_selected,
+    browser_render_lane_platform_default,
+    browser_backend_preference_from_text,
+    browser_render_lane_for_backend,
+    browser_vulkan_is_hardware_device_name,
+    browser_directx_is_hardware_device_name,
+    browser_classify_vulkan_tier,
+    browser_render_html_directx,
+    browser_present_pixels_with_backend
+}
+use app.browser.live_runtime_coordinator.{LiveBrowserRuntimeCoordinator}
+
+describe "DirectX browser render lane and backend telemetry":
+
+    it "recognizes directx lane and backend preference aliases":
+        expect(browser_render_lane_is_known(BROWSER_RENDER_LANE_DIRECTX)).to_be(true)
+        expect(browser_render_lane_for_backend(BrowserBackendPreference.DirectX)).to_equal("directx")
+        expect(browser_backend_preference_from_text("directx")).to_equal(Ok(BrowserBackendPreference.DirectX))
+        expect(browser_backend_preference_from_text("d3d11")).to_equal(Ok(BrowserBackendPreference.DirectX))
+        expect(browser_backend_preference_from_text("d3d12")).to_equal(Ok(BrowserBackendPreference.DirectX))
+        expect(browser_backend_preference_from_text("dx11")).to_equal(Ok(BrowserBackendPreference.DirectX))
+        expect(browser_backend_preference_from_text("dx12")).to_equal(Ok(BrowserBackendPreference.DirectX))
+
+    it "preserves vulkan default on browser_render_lane_selected and switches on platform_default":
+        expect(BROWSER_RENDER_LANE_DEFAULT).to_equal(BROWSER_RENDER_LANE_VULKAN)
+        val expected_platform = if is_windows(): BROWSER_RENDER_LANE_DIRECTX else: BROWSER_RENDER_LANE_DEFAULT
+        expect(browser_render_lane_platform_default()).to_equal(expected_platform)
+        expect(browser_render_lane_is_known(browser_render_lane_selected())).to_be(true)
+
+    it "accepts hardware adapters and rejects software/WARP adapters":
+        expect(browser_directx_is_hardware_device_name("AMD Radeon(TM) 8065S Graphics")).to_equal(BrowserFlag.On)
+        expect(browser_directx_is_hardware_device_name("directx-device-1")).to_equal(BrowserFlag.On)
+        expect(browser_vulkan_is_hardware_device_name("directx-device-1")).to_equal(BrowserFlag.On)
+
+        val rejected = [
+            "",
+            "   ",
+            "Microsoft Basic Render Driver",
+            "Microsoft Basic Display Adapter",
+            "D3D11 WARP",
+            "D3D12 WARP",
+            "Microsoft WARP",
+            "WARP Adapter",
+            "warp",
+            "llvmpipe",
+            "lavapipe",
+            "swiftshader",
+            "cpu"
+        ]
+        for name in rejected:
+            expect(browser_directx_is_hardware_device_name(name)).to_equal(BrowserFlag.Off)
+            expect(browser_vulkan_is_hardware_device_name(name)).to_equal(BrowserFlag.Off)
+
+    it "classifies DirectX hardware vs WARP adapters accurately across tiers":
+        expect(browser_classify_vulkan_tier(BrowserFlag.On, BrowserFlag.On, BrowserFlag.Off, "AMD Radeon(TM) 8065S Graphics")).to_equal(BROWSER_GPU_TIER_GPU_DIRECT)
+        expect(browser_classify_vulkan_tier(BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, "directx-device-1")).to_equal(BROWSER_GPU_TIER_GPU_READBACK)
+        expect(browser_classify_vulkan_tier(BrowserFlag.Off, BrowserFlag.On, BrowserFlag.On, "directx-device-1")).to_equal(BROWSER_GPU_TIER_CPU_UPLOAD)
+        expect(browser_classify_vulkan_tier(BrowserFlag.On, BrowserFlag.On, BrowserFlag.Off, "Microsoft Basic Render Driver")).to_equal(BROWSER_GPU_TIER_SOFTWARE)
+        expect(browser_classify_vulkan_tier(BrowserFlag.On, BrowserFlag.On, BrowserFlag.Off, "Microsoft Basic Display Adapter")).to_equal(BROWSER_GPU_TIER_SOFTWARE)
+        expect(browser_classify_vulkan_tier(BrowserFlag.On, BrowserFlag.On, BrowserFlag.Off, "D3D12 WARP")).to_equal(BROWSER_GPU_TIER_SOFTWARE)
+        expect(browser_classify_vulkan_tier(BrowserFlag.On, BrowserFlag.Off, BrowserFlag.Off, "directx-device-1")).to_equal(BROWSER_GPU_TIER_SOFTWARE)
+
+    it "supports explicit driver_label on LiveBrowserRuntimeCoordinator while preserving vulkan-live default":
+        var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+        val nav_epoch = coord.begin_coordinated_navigation("https://example.test/", BrowserFlag.Off).unwrap()
+
+        val (admit_vk, tel_vk) = coord.admit_damage_and_frame(
+            0, 0, 100, 100, nav_epoch, 0, 1,
+            "vulkan-device-1", BROWSER_GPU_TIER_GPU_READBACK, 1200
+        )
+        expect(admit_vk.accepted).to_equal(BrowserFlag.On)
+        expect(tel_vk.driver_label).to_equal("vulkan-live")
+
+        val (admit_dx, tel_dx) = coord.admit_damage_and_frame_for_backend(
+            0, 0, 100, 100, nav_epoch, 0, 2,
+            "AMD Radeon(TM) 8065S Graphics", BROWSER_GPU_TIER_GPU_READBACK, 900, "directx-live"
+        )
+        expect(admit_dx.accepted).to_equal(BrowserFlag.On)
+        expect(tel_dx.driver_label).to_equal("directx-live")
+        expect(tel_dx.gpu_device_name).to_equal("AMD Radeon(TM) 8065S Graphics")
+
+    it "returns exact pixel count, values, invalid-extent refusal, and fail-closed provenance":
+        val html = "<html><body style='background-color: white; width: 4px; height: 2px;'></body></html>"
+        val frame = browser_render_html_directx(html, 4, 2)
+        expect(frame.pixels.len()).to_equal(8)
+        if not is_windows():
+            expect(frame.backend).to_equal("software")
+            expect(frame.reason.len() > 0).to_be(true)
+        elif frame.backend == "directx":
+            expect(frame.reason).to_equal("")
+        else:
+            expect(frame.backend).to_equal("software")
+            expect(frame.reason.len() > 0).to_be(true)
+
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 4),
+            height: BrowserPixelSize(value: 2)
+        )
+        val solid: [u32] = [0xFFFFFFFFu32; 8]
+        val presented = browser_present_pixels_with_backend(solid, extent, BrowserBackendPreference.DirectX)
+        expect(presented.pixels.len()).to_equal(8)
+        expect(presented.pixels[0]).to_equal(0xFFFFFFFFu32)
+        expect(presented.pixels[7]).to_equal(0xFFFFFFFFu32)
+        if not is_windows():
+            expect(presented.backend).to_equal("software")
+            expect(presented.reason.len() > 0).to_be(true)
+        elif presented.backend == "directx":
+            expect(presented.reason).to_equal("")
+        else:
+            expect(presented.backend).to_equal("software")
+            expect(presented.reason.len() > 0).to_be(true)
+
+        val bad_extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 1)
+        )
+        val refused = browser_present_pixels_with_backend([], bad_extent, BrowserBackendPreference.DirectX)
+        expect(refused.backend).to_equal("refused")
