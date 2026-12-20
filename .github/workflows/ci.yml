@@ -180,6 +180,16 @@ jobs:
           fi
           echo "Build check PASS (src/app/browser/browser_types.spl)"
 
+          echo "=== Browser shell input runtime smoke ==="
+          shell_smoke_rc=0
+          timeout 60 "$SIMPLE_BIN" run test/02_integration/app/browser/browser_shell_input_smoke.spl >"$RUNNER_TEMP/browser_shell_input.log" 2>&1 || shell_smoke_rc=$?
+          if [ "$shell_smoke_rc" -ne 0 ] || ! grep -Fxq 'BROWSER_SHELL_INPUT_SMOKE_PASS' "$RUNNER_TEMP/browser_shell_input.log"; then
+            echo "::error::Browser shell input runtime smoke failed (rc=$shell_smoke_rc)"
+            tail -n 30 "$RUNNER_TEMP/browser_shell_input.log"
+            exit 1
+          fi
+          echo "BROWSER_SHELL_INPUT_SMOKE_PASS"
+
           if [ -n "" ]; then
             echo "=== Extra leaf compile check:  ==="
             ex_rc=0

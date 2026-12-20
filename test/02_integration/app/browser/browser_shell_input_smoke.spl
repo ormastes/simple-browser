@@ -1,0 +1,28 @@
+# Executable smoke of the Browser shell's input decisions from the standalone checkout.
+
+use app.browser.browser_types.{
+    BrowserCoord, BrowserFlag, BrowserModifierFlag, BrowserModifiers,
+    BrowserPixelSize, BrowserPoint, BrowserRect
+}
+
+fn main() -> i64:
+    val button = BrowserRect(
+        x: BrowserCoord(value: 10), y: BrowserCoord(value: 20),
+        width: BrowserPixelSize(value: 30), height: BrowserPixelSize(value: 40)
+    )
+    val inside = BrowserPoint(x: BrowserCoord(value: 10), y: BrowserCoord(value: 20))
+    val next_button_edge = BrowserPoint(x: BrowserCoord(value: 40), y: BrowserCoord(value: 20))
+    if button.contains(inside) != BrowserFlag.On or button.contains(next_button_edge) != BrowserFlag.Off:
+        print "Browser button hit testing failed at a boundary"
+        return 1
+
+    val control = BrowserModifiers(
+        shift: BrowserModifierFlag.Unset, ctrl: BrowserModifierFlag.Active,
+        alt: BrowserModifierFlag.Unset, meta: BrowserModifierFlag.Unset
+    )
+    if control.has_primary_accel() != BrowserFlag.On or BrowserModifiers.none().has_primary_accel() != BrowserFlag.Off:
+        print "Browser primary accelerator detection failed"
+        return 1
+
+    print "BROWSER_SHELL_INPUT_SMOKE_PASS"
+    0
