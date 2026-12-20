@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/ormastes/simple/release/1.0.0/assets/brand/simple-iceman.svg" width="72" alt="Simple"></p>
+
 # Simple Browser
 
 A web browser written in the [Simple language](https://github.com/ormastes/simple): HTML/CSS layout, painting, networking, tabs and bookmarks, with software, SIMD and GPU rendering backends.
