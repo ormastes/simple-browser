@@ -134,6 +134,26 @@ pub class LiveBrowserRuntimeCoordinator:
         frame_time_us: i64
     ) -> (VulkanFrameAdmitResult, VulkanFrameTelemetryRecord):
         """Mark dirty rect, admit frame via recovery machine, capture upload telemetry, and clear damage if accepted."""
+        self.admit_damage_and_frame_for_backend(
+            dx, dy, dw, dh, nav_epoch, layout_epoch, frame_seq,
+            gpu_device_name, paint_tier, frame_time_us, "vulkan-live"
+        )
+
+    @allow(primitive_api)  # Accepts pixel damage rect, epochs, frame sequence, frame time, and explicit driver_label
+    pub me admit_damage_and_frame_for_backend(
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        nav_epoch: i64,
+        layout_epoch: i64,
+        frame_seq: i64,
+        gpu_device_name: text,
+        paint_tier: text,
+        frame_time_us: i64,
+        driver_label: text
+    ) -> (VulkanFrameAdmitResult, VulkanFrameTelemetryRecord):
+        """Mark dirty rect, admit frame via recovery machine, capture upload telemetry with explicit driver_label."""
         val _ = self.damage_grid.mark_damage_rect(dx, dy, dw, dh)
         val damaged_tiles = self.damage_grid.dirty_count
         val total_tiles = self.damage_grid.total_tiles
@@ -144,7 +164,7 @@ pub class LiveBrowserRuntimeCoordinator:
         val ir_cmds: i64 = if accepted: 1 else: 0
         val telemetry = VulkanFrameTelemetryRecord(
             gpu_device_name: gpu_device_name,
-            driver_label: "vulkan-live",
+            driver_label: driver_label,
             paint_tier: paint_tier,
             draw_ir_commands: ir_cmds,
             document_gpu_draws: doc_draws,

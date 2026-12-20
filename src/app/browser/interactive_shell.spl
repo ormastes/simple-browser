@@ -19,6 +19,7 @@ use common.ui.access.{
     UiAccessSnapshot, WinTextActionRequest, WinTextActionResult,
     ui_access_snapshot_to_json
 }
+use std.gc_async_mut.env.platform.{is_windows}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.color.{rgba}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
@@ -553,17 +554,26 @@ fn _truncate_label(label: text, max_chars: i32) -> text:
     label.slice(0, (max_chars - 3).to_i64()) + "..."
 
 fn _create_shell_engine(w: i32, h: i32, pref: BrowserBackendPreference) -> (Engine2D, text, text):
+    val auto_backend = if is_windows(): "directx" else: "vulkan"
     val req = match pref:
         case BrowserBackendPreference.Cpu: "cpu"
         case BrowserBackendPreference.Vulkan: "vulkan"
         case BrowserBackendPreference.DirectX: "directx"
-        case BrowserBackendPreference.Auto: "vulkan"
+        case BrowserBackendPreference.Auto: auto_backend
     if req == "cpu":
         return (Engine2D.create_with_backend(w, h, "software"), "cpu", "")
     match Engine2D.create_requested_backend(w, h, req):
         Ok(eng):
-            return (eng, req, "")
+            val actual = if eng.selected_backend_name != "": eng.selected_backend_name else: req
+            return (eng, actual, "")
         Err(reason):
+            if pref == BrowserBackendPreference.Auto and req == "directx":
+                match Engine2D.create_requested_backend(w, h, "vulkan"):
+                    Ok(vk_eng):
+                        val actual_vk = if vk_eng.selected_backend_name != "": vk_eng.selected_backend_name else: "vulkan"
+                        return (vk_eng, actual_vk, "")
+                    Err(vk_reason):
+                        return (Engine2D.create_with_backend(w, h, "software"), "software", "directx unavailable: {reason}; vulkan unavailable: {vk_reason}")
             return (Engine2D.create_with_backend(w, h, "software"), "software", "{req} unavailable: {reason}")
 
 fn _target_has_hover_visual(kind: BrowserChromeTargetKind) -> bool:
@@ -1258,6 +1268,7 @@ pub class BrowserShellCompositor:
     cached_strip_origin_y: i32
     cached_strip_width: i32
     cached_strip_height: i32
+    cached_strip_backend: text
     last_dirty_x: i32
     last_dirty_y: i32
     last_dirty_w: i32
@@ -1307,6 +1318,7 @@ impl BrowserShellCompositor:
             cached_strip_origin_y: 0,
             cached_strip_width: 0,
             cached_strip_height: 0,
+            cached_strip_backend: "cpu",
             last_dirty_x: 0,
             last_dirty_y: 0,
             last_dirty_w: 0,
@@ -1385,6 +1397,7 @@ impl BrowserShellCompositor:
         self.cached_strip_origin_y = 0
         self.cached_strip_width = 0
         self.cached_strip_height = 0
+        self.cached_strip_backend = "cpu"
         self.scroll_dirty = BrowserFlag.Off
 
     fn can_scroll_within_strip(next_scroll_y: i32, cr_w: i32, cr_h: i32) -> bool:
@@ -1694,9 +1707,10 @@ impl BrowserShellCompositor:
                     width: cr.width,
                     height: BrowserPixelSize(value: strip_h)
                 )
+                val content_auto = if is_windows(): BrowserBackendPreference.DirectX else: BrowserBackendPreference.Vulkan
                 val content_pref = match self.backend_preference:
                     case BrowserBackendPreference.Vulkan: BrowserBackendPreference.Vulkan
-                    case BrowserBackendPreference.Auto: BrowserBackendPreference.Vulkan
+                    case BrowserBackendPreference.Auto: content_auto
                     case BrowserBackendPreference.DirectX: BrowserBackendPreference.DirectX
                     case BrowserBackendPreference.Cpu: BrowserBackendPreference.Cpu
                 val strip_frame = browser_render_session_document_with_backend_images(
@@ -1712,6 +1726,7 @@ impl BrowserShellCompositor:
                     self.cached_strip_origin_y = strip_origin_y
                     self.cached_strip_width = cr.width.value
                     self.cached_strip_height = strip_h
+                    self.cached_strip_backend = strip_frame.backend
                     val view_px = _slice_viewport_from_strip(
                         strip_frame.pixels, cr.width.value, cr.height.value,
                         strip_h, scroll_y.value - strip_origin_y
@@ -1734,8 +1749,8 @@ impl BrowserShellCompositor:
                     self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, view_px)
                     self.last_page_pixels = view_px
                 self.scroll_dirty = BrowserFlag.Off
-                content_backend_used = self.eng_backend_label
-            elif self.can_scroll_within_strip(scroll_y.value, cr.width.value, cr.height.value) and self.eng_backend_label == "vulkan":
+                content_backend_used = self.cached_strip_backend
+            elif self.can_scroll_within_strip(scroll_y.value, cr.width.value, cr.height.value) and (self.eng_backend_label == "vulkan" or self.eng_backend_label == "directx"):
                 val view_px = _slice_viewport_from_strip(
                     self.cached_strip_pixels, cr.width.value, cr.height.value,
                     self.cached_strip_height, scroll_y.value - self.cached_strip_origin_y
@@ -1743,15 +1758,15 @@ impl BrowserShellCompositor:
                 if view_px.len() == (cr.width.value.to_i64() * cr.height.value.to_i64()):
                     self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, view_px)
                     self.last_page_pixels = view_px
-                content_backend_used = self.eng_backend_label
+                content_backend_used = self.cached_strip_backend
             elif self.last_page_pixels.len() == (cr.width.value * cr.height.value).to_i64():
-                if self.eng_backend_label == "vulkan":
+                if self.eng_backend_label == "vulkan" or self.eng_backend_label == "directx":
                     self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.last_page_pixels)
-                content_backend_used = self.eng_backend_label
+                content_backend_used = self.cached_strip_backend
             else:
                 self.eng.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.chrome_palette.content_fallback_bg.value)
 
-        if self.chrome_dirty == BrowserFlag.On or self.eng_backend_label == "vulkan":
+        if self.chrome_dirty == BrowserFlag.On or self.eng_backend_label == "vulkan" or self.eng_backend_label == "directx":
             _paint_chrome_onto_engine2d(
                 self.eng, self.fonts, is_liquid, is_light,
                 layout, controller, tabs_find, hovered, hovered_tab.value,
@@ -1817,7 +1832,9 @@ impl BrowserShellCompositor:
             elif self.eng_backend_label == "directx" and vulkan_rb_ok:
                 out_backend = "directx"
                 out_reason = ""
-                out_tier = BROWSER_GPU_TIER_GPU_READBACK
+                val gpu_paint_ok = if content_backend_used == "directx": BrowserFlag.On else: BrowserFlag.Off
+                val dev_id = if rb.device_identity != 0: "directx-device-{rb.device_identity}" else: "directx-device"
+                out_tier = browser_classify_vulkan_tier(gpu_paint_ok, BrowserFlag.On, BrowserFlag.On, dev_id)
             else:
                 out_backend = "software"
                 if out_reason == "":
