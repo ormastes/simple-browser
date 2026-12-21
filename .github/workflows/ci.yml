@@ -148,7 +148,7 @@ jobs:
           SDK_DIR="${{ steps.sdk.outputs.sdk_dir }}"
           export SIMPLE_LIB="$PWD/_simple_stdlib/src"
           CRASH_RE='SIGSEGV|SIGABRT|SIGILL|SIGBUS|Segmentation fault|panic:|stack overflow|Assertion failed|core dumped|fatal runtime error|Aborted \(core dumped\)'
-          trap 'rm -rf .ci-probe /tmp/ci_native_probe_bin' EXIT
+          trap 'rm -rf .ci-probe /tmp/ci_native_probe_bin /tmp/ci_browser_shell_input_smoke' EXIT
 
           run_no_crash() {
             _label=$1
@@ -182,7 +182,18 @@ jobs:
 
           echo "=== Browser shell input runtime smoke ==="
           shell_smoke_rc=0
-          timeout 60 "$SIMPLE_BIN" run test/02_integration/app/browser/browser_shell_input_smoke.spl >"$RUNNER_TEMP/browser_shell_input.log" 2>&1 || shell_smoke_rc=$?
+          if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?run[[:space:]]'; then
+            timeout 60 "$SIMPLE_BIN" run test/02_integration/app/browser/browser_shell_input_smoke.spl >"$RUNNER_TEMP/browser_shell_input.log" 2>&1 || shell_smoke_rc=$?
+          else
+            SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build test/02_integration/app/browser/browser_shell_input_smoke.spl --opt-level=aggressive -o /tmp/ci_browser_shell_input_smoke >"$RUNNER_TEMP/browser_shell_input_build.log" 2>&1 || shell_smoke_rc=$?
+            if [ "$shell_smoke_rc" -ne 0 ] || grep -Eiq "$CRASH_RE" "$RUNNER_TEMP/browser_shell_input_build.log"; then
+              echo "::error::Browser shell input smoke native-build failed (rc=$shell_smoke_rc)"
+              tail -n 30 "$RUNNER_TEMP/browser_shell_input_build.log"
+              exit 1
+            fi
+            timeout 30 /tmp/ci_browser_shell_input_smoke >"$RUNNER_TEMP/browser_shell_input.log" 2>&1 || shell_smoke_rc=$?
+            rm -f /tmp/ci_browser_shell_input_smoke
+          fi
           if [ "$shell_smoke_rc" -ne 0 ] || ! grep -Fxq 'BROWSER_SHELL_INPUT_SMOKE_PASS' "$RUNNER_TEMP/browser_shell_input.log"; then
             echo "::error::Browser shell input runtime smoke failed (rc=$shell_smoke_rc)"
             tail -n 30 "$RUNNER_TEMP/browser_shell_input.log"
