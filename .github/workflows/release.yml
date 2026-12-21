@@ -45,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout Simple stdlib (sparse src/lib)
+      - name: Checkout Simple donor sources (sparse)
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
@@ -54,6 +54,14 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             src/lib
+            src/app/ui.render
+            src/compiler/00.common
+            src/compiler/10.frontend
+            src/compiler/15.blocks
+            src/compiler/35.semantics
+            src/os/hosted
+            src/os/compositor
+            src/os/sosix
           persist-credentials: false
 
       - name: Resolve version and verify package manifests
@@ -219,27 +227,48 @@ jobs:
           export SIMPLE_LIB="$PWD/_simple_stdlib/src"
           CRASH_RE='SIGSEGV|SIGABRT|SIGILL|SIGBUS|Segmentation fault|panic:|stack overflow|Assertion failed|core dumped|fatal runtime error|Aborted \(core dumped\)'
           CREATED_STDLIB_LINKS=""
+          CREATED_STDLIB_DIRS=""
           cleanup_ci() {
             rm -rf .ci-probe /tmp/ci_native_probe_bin
             for _lnk in $CREATED_STDLIB_LINKS; do
               rm -f "$_lnk"
             done
+            for _dir in $CREATED_STDLIB_DIRS; do
+              rmdir "$_dir" 2>/dev/null || true
+            done
           }
           trap cleanup_ci EXIT
-          if [ -d "$PWD/_simple_stdlib/src/lib" ]; then
-            if [ ! -e src/lib ]; then
-              ln -s "$PWD/_simple_stdlib/src/lib" src/lib
-              CREATED_STDLIB_LINKS="src/lib"
-            else
-              for _item in "$PWD/_simple_stdlib/src/lib/"*; do
+          for _rel in \
+            src/lib \
+            src/app/ui.render \
+            src/compiler/00.common \
+            src/compiler/10.frontend \
+            src/compiler/15.blocks \
+            src/compiler/35.semantics \
+            src/os/hosted \
+            src/os/compositor \
+            src/os/sosix; do
+            _src="$PWD/_simple_stdlib/$_rel"
+            [ -e "$_src" ] || continue
+            _parent=$(dirname "$_rel")
+            if [ ! -d "$_parent" ]; then
+              mkdir -p "$_parent"
+              CREATED_STDLIB_DIRS="$_parent $CREATED_STDLIB_DIRS"
+            fi
+            if [ ! -e "$_rel" ]; then
+              ln -s "$_src" "$_rel"
+              CREATED_STDLIB_LINKS="$_rel $CREATED_STDLIB_LINKS"
+            elif [ -d "$_src" ]; then
+              for _item in "$_src/"*; do
+                [ -e "$_item" ] || continue
                 _base=$(basename "$_item")
-                if [ ! -e "src/lib/$_base" ]; then
-                  ln -s "$_item" "src/lib/$_base"
-                  CREATED_STDLIB_LINKS="$CREATED_STDLIB_LINKS src/lib/$_base"
+                if [ ! -e "$_rel/$_base" ]; then
+                  ln -s "$_item" "$_rel/$_base"
+                  CREATED_STDLIB_LINKS="$_rel/$_base $CREATED_STDLIB_LINKS"
                 fi
               done
             fi
-          fi
+          done
 
           run_no_crash() {
             _label=$1
@@ -520,7 +549,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout Simple stdlib (sparse src/lib)
+      - name: Checkout Simple donor sources (sparse)
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
@@ -529,6 +558,14 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             src/lib
+            src/app/ui.render
+            src/compiler/00.common
+            src/compiler/10.frontend
+            src/compiler/15.blocks
+            src/compiler/35.semantics
+            src/os/hosted
+            src/os/compositor
+            src/os/sosix
           persist-credentials: false
 
       - name: Set up Python
@@ -676,19 +713,37 @@ jobs:
           )
 
           created_links = []
-          stdlib_dir = pathlib.Path("_simple_stdlib/src/lib")
-          src_lib = pathlib.Path("src/lib")
+          created_dirs = []
+          donor_paths = [
+              "src/lib",
+              "src/app/ui.render",
+              "src/compiler/00.common",
+              "src/compiler/10.frontend",
+              "src/compiler/15.blocks",
+              "src/compiler/35.semantics",
+              "src/os/hosted",
+              "src/os/compositor",
+              "src/os/sosix",
+          ]
           try:
-              if stdlib_dir.is_dir():
-                  if not src_lib.exists():
+              for rel in donor_paths:
+                  src_dir = pathlib.Path("_simple_stdlib") / rel
+                  if not src_dir.is_dir():
+                      continue
+                  dst_dir = pathlib.Path(rel)
+                  parent = dst_dir.parent
+                  if not parent.exists():
+                      parent.mkdir(parents=True, exist_ok=True)
+                      created_dirs.append(parent)
+                  if not dst_dir.exists():
                       if os_family == "windows":
-                          shutil.copytree(stdlib_dir, src_lib)
+                          shutil.copytree(src_dir, dst_dir)
                       else:
-                          src_lib.symlink_to(stdlib_dir.resolve())
-                      created_links.append(src_lib)
+                          dst_dir.symlink_to(src_dir.resolve())
+                      created_links.append(dst_dir)
                   else:
-                      for item in stdlib_dir.iterdir():
-                          dst = src_lib / item.name
+                      for item in src_dir.iterdir():
+                          dst = dst_dir / item.name
                           if not dst.exists():
                               if os_family == "windows":
                                   if item.is_dir():
@@ -896,6 +951,11 @@ jobs:
                       lnk.unlink(missing_ok=True)
                   elif lnk.is_dir():
                       shutil.rmtree(lnk, ignore_errors=True)
+              for d in reversed(created_dirs):
+                  try:
+                      d.rmdir()
+                  except OSError:
+                      pass
           PYEOF
 
       - name: Upload native package archive
