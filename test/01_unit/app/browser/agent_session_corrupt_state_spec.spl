@@ -1,0 +1,50 @@
+"""
+# Agent session state with a missing key
+
+A saved session that lacks a key must be refused, and the error must name the
+missing key. The loader read each key with `match _sdn_get(d, k)?.as_str():`.
+`?.` on a Result is optional chaining, so the Err was dropped there and the
+caller was told "must be string". The session was still refused.
+
+`active`, `profile_id`, `trust_domain` and `sensitive_fields` decide what an
+agent may do in the page, so none of them may fall back to a default.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_delete, file_read_result, file_write_exact, getpid}
+use app.browser.service.persistent_agent_session.{browser_agent_session_run}
+
+fn status_without(key: text) -> text:
+    val sock = "/tmp/simple_browser_agent_session_without_{key}.{getpid()}.sdn"
+    match browser_agent_session_run(["session", "start", "--socket", sock, "--page", "https://a.example.test/"]):
+        Ok(_): pass_dn
+        Err(e): return "start: {e}"
+    val whole = file_read_result(sock).unwrap()
+    val cut = whole.replace(key, "x_{key}")
+    if cut == whole: return "key not in the file"
+    val written = file_write_exact(sock, cut)
+    val shown = match browser_agent_session_run(["session", "status", "--socket", sock]):
+        Ok(_): "ADMITTED"
+        Err(e): "Err {e}"
+    val removed = file_delete(sock)
+    shown
+
+fn missing(key: text) -> text:
+    "Err corrupt session SDN: missing '{key}'"
+
+describe "agent session state with a missing key":
+    it "names a missing text key":
+        expect(status_without("profile_id")).to_equal(missing("profile_id"))
+        expect(status_without("trust_domain")).to_equal(missing("trust_domain"))
+
+    it "names a missing bool key":
+        expect(status_without("active")).to_equal(missing("active"))
+
+    it "names a missing int key":
+        expect(status_without("frame_generation")).to_equal(missing("frame_generation"))
+
+    it "names a missing list key":
+        expect(status_without("sensitive_fields")).to_equal(missing("sensitive_fields"))
+
+    it "names a missing draft list":
+        expect(status_without("form_drafts")).to_equal(missing("form_drafts"))
