@@ -1,0 +1,33 @@
+# Native smoke for CI: the RC package has no test runner, so the full spec
+# (test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl) cannot run there.
+use app.browser.bounded_byte_lru_cache.{BoundedByteLruCache, CachePutOutcome}
+
+fn wrong(what: text, ok: bool) -> i64:
+    if ok: return 0
+    print "wrong: {what}"
+    1
+
+fn main() -> i64:
+    var bad = 0
+    var cache = BoundedByteLruCache.create(2, 100)
+    bad = bad + wrong("insert a", cache.put("a", "alpha", 10) == CachePutOutcome.Inserted)
+    bad = bad + wrong("insert b", cache.put("b", "beta", 10) == CachePutOutcome.Inserted)
+    bad = bad + wrong("get a", (cache.get("a") ?? "") == "alpha")
+    bad = bad + wrong("get of a missing key", cache.get("z").is_none())
+    bad = bad + wrong("hit and miss counts", cache.hits == 1 and cache.misses == 1)
+
+    # Third entry: "b" was used least recently and must go.
+    bad = bad + wrong("insert c", cache.put("c", "gamma", 10) == CachePutOutcome.Inserted)
+    bad = bad + wrong("eviction by count", cache.contains("a") and not cache.contains("b") and cache.contains("c"))
+    bad = bad + wrong("bytes after eviction", cache.current_bytes == 20 and cache.evictions == 1)
+
+    # 20 + 85 bytes exceed 100: only "a" has to go.
+    bad = bad + wrong("insert d", cache.put("d", "delta", 85) == CachePutOutcome.Inserted)
+    bad = bad + wrong("eviction by bytes", not cache.contains("a") and cache.contains("d") and cache.current_bytes == 95)
+
+    bad = bad + wrong("oversize refusal", cache.put("big", "x", 200) == CachePutOutcome.RejectedOversize)
+    bad = bad + wrong("empty key refusal", cache.put("", "x", 1) == CachePutOutcome.RejectedInvalid)
+    bad = bad + wrong("state after refusals", cache.current_bytes == 95 and cache.count() == 2)
+    if bad > 0: return 1
+    print "BROWSER_CACHE_SMOKE_PASS"
+    0

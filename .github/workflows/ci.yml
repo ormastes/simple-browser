@@ -20,7 +20,7 @@ jobs:
   build-and-test:
     name: Manifest, Build & No-Crash Test (simple-browser)
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -70,7 +70,7 @@ jobs:
             [ -s "$mpath" ] || { echo "ERROR: missing or empty member manifest $mpath" >&2; exit 1; }
           done
           [ -s "src/app/browser/browser_types.spl" ] || { echo "ERROR: missing check target src/app/browser/browser_types.spl" >&2; exit 1; }
-          [ -s "test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl" ] || { echo "ERROR: missing representative test test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl" >&2; exit 1; }
+          [ -s "test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl" ] || { echo "ERROR: missing native smoke test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl" >&2; exit 1; }
           echo "Manifest verified: $manifest (simple-browser)"
 
       - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
@@ -150,7 +150,7 @@ jobs:
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
           echo "sdk_dir=$sdk_dir" >> "$GITHUB_OUTPUT"
 
-      - name: Compile check, native probe exec, and representative test (no-crash contract)
+      - name: Compile check, native probe exec, and native smoke (no spec runs here)
         run: |
           set -eu
           SIMPLE_BIN="${{ steps.sdk.outputs.bin }}"
@@ -160,7 +160,7 @@ jobs:
           CREATED_DONOR_LINKS=""
           CREATED_DONOR_DIRS=""
           cleanup_ci() {
-            rm -rf .ci-probe /tmp/ci_native_probe_bin /tmp/ci_browser_shell_input_smoke
+            rm -rf .ci-probe /tmp/ci_native_probe_bin /tmp/ci_browser_cache_smoke /tmp/ci_browser_shell_input_smoke
             for _lnk in $CREATED_DONOR_LINKS; do
               rm -f "$_lnk"
             done
@@ -208,7 +208,7 @@ jobs:
             fi
           done
 
-          run_no_crash() {
+          run_must_pass() {
             _label=$1
             _log=$2
             shift 2
@@ -221,11 +221,11 @@ jobs:
             fi
             if [ "$_rc" -eq 0 ]; then
               echo "$_label: PASS"
-            else
-              echo "$_label: TEST_FAIL_NO_CRASH (rc=$_rc)"
-              tail -n 15 "$_log"
+              return 0
             fi
-            return 0
+            echo "::error::$_label failed (rc=$_rc)"
+            tail -n 15 "$_log"
+            return 1
           }
 
           echo "=== Build/Compile check: src/app/browser/browser_types.spl ==="
@@ -306,13 +306,26 @@ jobs:
             exit 1
           fi
           [ -x /tmp/ci_native_probe_bin ] || { echo "::error::/tmp/ci_native_probe_bin missing or not executable" >&2; exit 1; }
-          run_no_crash "Native probe exec (/tmp/ci_native_probe_bin)" "$RUNNER_TEMP/probe_exec.log" timeout 30 /tmp/ci_native_probe_bin
+          run_must_pass "Native probe exec (/tmp/ci_native_probe_bin)" "$RUNNER_TEMP/probe_exec.log" timeout 30 /tmp/ci_native_probe_bin
           cat "$RUNNER_TEMP/probe_exec.log"
 
-          if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
-            run_no_crash "Representative test (test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl)" "$RUNNER_TEMP/test.log"               env SIMPLE_LIB="$SIMPLE_LIB" "$SIMPLE_BIN" test "test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl" --mode=interpreter
-          else
-            echo "Bootstrap compiler does not expose 'simple test'; verifying test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl syntax/structure (native probe executed above)"
-            grep -Eq 'describe[[:space:]]+|it[[:space:]]+|fn[[:space:]]+' "test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl"
-            echo "Representative test (test/01_unit/app/browser/bounded_byte_lru_cache_spec.spl): BOOTSTRAP_PRESENT_OK"
+          # The RC package has no test runner, so no spec runs here. This native
+          # program checks real results instead and fails on any wrong one.
+          # Covers: insert, eviction by entry count and by bytes, last-use order,
+          # refusal of oversize entries and empty keys, hit and miss counts.
+          # Does not cover: update in place, remove, clear, telemetry text, the
+          # studio catalog search, or any other browser module.
+          echo "=== Native smoke: test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl ==="
+          smoke_build_rc=0
+          # 600 s until the first GitHub runs are measured; then about three times that.
+          smoke_build_started=$(date +%s)
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 600 "$SIMPLE_BIN" native-build test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl --opt-level=aggressive -o /tmp/ci_browser_cache_smoke >"$RUNNER_TEMP/smoke_build.log" 2>&1 || smoke_build_rc=$?
+          echo "Native smoke build: rc=$smoke_build_rc, $(( $(date +%s) - smoke_build_started )) s of 600 s"
+          if [ "$smoke_build_rc" -ne 0 ] || grep -Eiq "$CRASH_RE" "$RUNNER_TEMP/smoke_build.log"; then
+            echo "::error::Native smoke build failed (rc=$smoke_build_rc)"
+            tail -n 30 "$RUNNER_TEMP/smoke_build.log"
+            exit 1
           fi
+          run_must_pass "Native smoke (test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl)" "$RUNNER_TEMP/smoke.log" timeout 30 /tmp/ci_browser_cache_smoke
+          grep -Fxq 'BROWSER_CACHE_SMOKE_PASS' "$RUNNER_TEMP/smoke.log" || { echo "::error::native smoke did not report a pass" >&2; exit 1; }
+          echo "Specs (*_spec.spl): NOT RUN"
