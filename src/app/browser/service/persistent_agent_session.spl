@@ -172,22 +172,26 @@ fn _sdn_get(d: SdnValue, k: text) -> Result<SdnValue, text>:
         None: Err("corrupt session SDN: missing '{k}'")
 
 fn _sdn_str(d: SdnValue, k: text) -> Result<text, text>:
-    match _sdn_get(d, k)?.as_str():
+    val found = _sdn_get(d, k)?
+    match found.as_str():
         Some(s): Ok(s)
         None: Err("corrupt session SDN: '{k}' must be string")
 
 fn _sdn_bool(d: SdnValue, k: text) -> Result<bool, text>:
-    match _sdn_get(d, k)?.as_bool():
+    val found = _sdn_get(d, k)?
+    match found.as_bool():
         Some(b): Ok(b)
         None: Err("corrupt session SDN: '{k}' must be bool")
 
 fn _sdn_i64(d: SdnValue, k: text) -> Result<i64, text>:
-    match _sdn_get(d, k)?.as_i64():
+    val found = _sdn_get(d, k)?
+    match found.as_i64():
         Some(n): Ok(n)
         None: Err("corrupt session SDN: '{k}' must be int")
 
 fn _sdn_str_list(d: SdnValue, k: text) -> Result<[text], text>:
-    val arr = match _sdn_get(d, k)?.as_array():
+    val found = _sdn_get(d, k)?
+    val arr = match found.as_array():
         Some(a): a
         None: return Err("corrupt session SDN: '{k}' must be array")
     var out: [text] = []
@@ -205,7 +209,8 @@ fn _parse_session_sdn(src: text, socket_path: text) -> Result<PersistentAgentSes
     if not parsed.is_dict(): return Err("corrupt session SDN: root must be dict")
     val schema = _sdn_str(parsed, "schema")?
     if schema != AGENT_SESSION_SCHEMA: return Err("corrupt session SDN: unexpected schema '{schema}'")
-    val dv = match _sdn_get(parsed, "form_drafts")?.as_array():
+    val found = _sdn_get(parsed, "form_drafts")?
+    val dv = match found.as_array():
         Some(a): a
         None: return Err("corrupt session SDN: form_drafts must be array")
     var drafts: [AgentFormDraft] = []
