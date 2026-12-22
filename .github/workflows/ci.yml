@@ -44,6 +44,7 @@ jobs:
             src/os/hosted
             src/os/compositor
             src/os/sosix
+            src/plugins
           persist-credentials: false
 
       - name: Verify package manifest and metadata consistency
@@ -172,19 +173,19 @@ jobs:
           # Link the minimal donor sparse-checkout paths into src/ because
           # simple-bootstrap resolves module roots relative to src/ and src/lib/.
           # (src/lib -> std.*, src/app/ui.render -> app.ui.render.*,
-          #  src/compiler/{00.common,10.frontend,15.blocks,35.semantics} ->
-          #    transitive closure of std.gc_async_mut.gpu.browser_simple_parser_host,
-          #  src/os/{hosted,compositor,sosix} -> os.* imports in app.browser.)
+          #  src/compiler -> transitive closure of
+          #    std.gc_async_mut.gpu.browser_simple_parser_host,
+          #  src/os -> os.* imports in app.browser.)
+          # Link src/compiler and src/os whole. native-build takes both as source
+          # roots, and its inventory does not descend into a linked directory
+          # below a root: linking only src/compiler/00.common etc. gave
+          # "source-inventory-root-empty: ... 'src/compiler'".
           for _rel in \
             src/lib \
             src/app/ui.render \
-            src/compiler/00.common \
-            src/compiler/10.frontend \
-            src/compiler/15.blocks \
-            src/compiler/35.semantics \
-            src/os/hosted \
-            src/os/compositor \
-            src/os/sosix; do
+            src/compiler \
+            src/os \
+            src/plugins; do
             _src="$PWD/_simple_stdlib/$_rel"
             [ -e "$_src" ] || continue
             _parent=$(dirname "$_rel")
