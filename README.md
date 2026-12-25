@@ -8,7 +8,7 @@ A web browser written in the [Simple language](https://github.com/ormastes/simpl
 
 ## Status
 
-Version 0.1.0 (`package.sdn`, id `simple-browser`), under active development. Last tested against SDK `rc-1.0.0-rc.74` on `linux-aarch64`. Rendering parity against headless Chrome is tracked per fixture in `doc/08_tracking/perf/`, and screenshots are in `doc/screenshots/web_variety/`.
+Version 0.1.1 (`package.sdn`, id `simple-browser`), under active development. Last tested against SDK `rc-1.0.0-rc.74` on `linux-aarch64`. Rendering parity against headless Chrome is tracked per fixture in `doc/08_tracking/perf/`, and screenshots are in `doc/screenshots/web_variety/`.
 
 ## Requirements
 

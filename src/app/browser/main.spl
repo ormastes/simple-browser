@@ -27,7 +27,7 @@ use app.browser.service.persistent_agent_session.{browser_agent_session_cli}
 use std.common.json.{json_escape_string}
 
 val TOOL_NAME = "Simple Browser"
-val TOOL_VERSION = "0.1.0"
+val TOOL_VERSION = "0.1.1"
 val DEFAULT_URL = "simple://home"
 # Default window/page size: a realistic 4K frame. These are PHYSICAL pixels:
 # on a 2x Retina display the window is 1920x1080 points backed by a

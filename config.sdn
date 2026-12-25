@@ -4,7 +4,7 @@
 
 project:
   name: simple-browser-platform
-  version: 0.1.0
+  version: 0.1.1
 
 browser:
   homepage: "about:blank"

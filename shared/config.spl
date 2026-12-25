@@ -34,7 +34,7 @@ class BrowserConfig:
     static fn default() -> BrowserConfig:
         BrowserConfig(
             name: "simple-browser-platform",
-            version: "0.1.0",
+            version: "0.1.1",
             homepage: "about:blank",
             user_agent: "SimpleBrowser/0.1 (Simple Language)",
             tab_limit: 64,
