@@ -158,3 +158,24 @@ html, body { margin: 0; padding: 0; background-color: rgb(250, 250, 250); }
         val probe_border_idx: i64 = (2 * 24 + 10).to_i64()
         expect(light_px[probe_body_idx] == dark_px[probe_body_idx]).to_be(false)
         expect(dark_px[probe_border_idx] == reduced_px[probe_border_idx]).to_be(false)
+
+    it "resolves glass_light and glass_dark to their own snapshots and schemes":
+        step("Resolve glass_light and glass_dark profiles and verify distinct canonical IDs and snapshots")
+        val glight = resolve_browser_gui_theme_v1("glass_light", BrowserFlag.Off)
+        val gdark = resolve_browser_gui_theme_v1("glass_dark", BrowserFlag.Off)
+        val flight = resolve_browser_gui_theme_v1("fluid_light", BrowserFlag.Off)
+        val aetheric = resolve_browser_gui_theme_v1("aetheric_dark", BrowserFlag.Off)
+
+        expect(glight.theme_id).to_equal("glass_light")
+        expect(glight.color_scheme).to_equal("light")
+        expect(glight.snapshot.id).to_equal("glass_light")
+        expect(glight.root_theme_attrs).to_contain("data-wm-theme=\"glass_light\"")
+        expect(glight.root_theme_attrs).to_contain("data-color-scheme=\"light\"")
+        expect(glight.snapshot.id == flight.snapshot.id).to_be(false)
+
+        expect(gdark.theme_id).to_equal("glass_dark")
+        expect(gdark.color_scheme).to_equal("dark")
+        expect(gdark.snapshot.id).to_equal("glass_dark")
+        expect(gdark.root_theme_attrs).to_contain("data-wm-theme=\"glass_dark\"")
+        expect(gdark.root_theme_attrs).to_contain("data-color-scheme=\"dark\"")
+        expect(gdark.snapshot.id == aetheric.snapshot.id).to_be(false)
