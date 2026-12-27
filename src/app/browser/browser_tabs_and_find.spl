@@ -9,6 +9,8 @@ use std.common.text_search_bmh.{
     TextSearchLimit, TextSearchMatchIndex, TextSearchCasePolicy, TextSearchDirection,
     bmh_search_text, bmh_step_active_match
 }
+use common.ui.widget.{WidgetNode}
+use common.ui.builder.{TabItem, keyed_tabs, keyed_tabs_reorder, keyed_tabs_close}
 use nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
 use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState}
 use app.browser.browser_types.{
@@ -216,6 +218,124 @@ impl BrowserTabAndFindState:
             pinned: next_pin,
             active: cur.active
         )
+
+    fn active_tab_id() -> text:
+        val idx = self.active_index.value
+        if idx < 0 or idx >= self.tabs.len().to_i32():
+            if self.tabs.len() > 0:
+                return self.tabs[0].tab_id
+            return "tab-1"
+        self.tabs[idx].tab_id
+
+    fn to_common_tab_items() -> [TabItem]:
+        """Project browser tabs into `common.ui.builder.TabItem` descriptors
+        keyed by immutable `tab_id`."""
+        var out: [TabItem] = []
+        for t in self.tabs:
+            out.push(TabItem(
+                key: t.tab_id,
+                label: t.title,
+                closable: t.pinned == BrowserFlag.Off,
+                dirty: false
+            ))
+        out
+
+    fn build_keyed_tabs_widget(widget_id: text) -> WidgetNode:
+        """Build a portable `common.ui.builder.keyed_tabs` widget bound to
+        immutable `tab_id` keys."""
+        keyed_tabs(widget_id, self.to_common_tab_items(), self.active_tab_id())
+
+    me select_tab_by_id(tab_id: text) -> BrowserFlag:
+        var i: i32 = 0
+        val n = self.tabs.len().to_i32()
+        while i < n:
+            if self.tabs[i].tab_id == tab_id:
+                return self.select_tab(BrowserTabIndex(value: i))
+            i = i + 1
+        BrowserFlag.Off
+
+    me reorder_tab(from_idx: BrowserTabIndex, to_idx: BrowserTabIndex) -> BrowserFlag:
+        """Reorder tabs via `common.ui.builder.keyed_tabs_reorder` while keeping
+        active tab identity and per-tab scroll offsets attached to each `tab_id`."""
+        val n = self.tabs.len().to_i32()
+        if n <= 1 or from_idx.value < 0 or from_idx.value >= n or to_idx.value < 0 or to_idx.value >= n or from_idx.value == to_idx.value:
+            return BrowserFlag.Off
+        val active_key = self.active_tab_id()
+        val reordered_items = keyed_tabs_reorder(self.to_common_tab_items(), from_idx.value, to_idx.value)
+        var next_tabs: [BrowserTabItem] = []
+        var next_scrolls: [BrowserScrollOffset] = []
+        var next_active: i32 = 0
+        var out_idx: i32 = 0
+        for item in reordered_items:
+            var src_i: i32 = 0
+            while src_i < n:
+                if self.tabs[src_i].tab_id == item.key:
+                    val is_act = item.key == active_key
+                    if is_act:
+                        next_active = out_idx
+                    val orig = self.tabs[src_i]
+                    next_tabs.push(BrowserTabItem(
+                        tab_id: orig.tab_id,
+                        title: orig.title,
+                        url: orig.url,
+                        pinned: orig.pinned,
+                        active: if is_act: BrowserFlag.On else: BrowserFlag.Off
+                    ))
+                    next_scrolls.push(self.tab_scrolls[src_i])
+                    out_idx = out_idx + 1
+                    src_i = n
+                else:
+                    src_i = src_i + 1
+        self.tabs = next_tabs
+        self.tab_scrolls = next_scrolls
+        self.active_index = BrowserTabIndex(value: next_active)
+        BrowserFlag.On
+
+    me close_tab_by_id(close_tab_id: text) -> BrowserTabIndex:
+        """Close a tab by immutable `tab_id` via `common.ui.builder.keyed_tabs_close`,
+        refusing to close pinned tabs and preserving active tab identity and scroll offsets."""
+        val n = self.tabs.len().to_i32()
+        var found_idx: i32 = -1
+        var i: i32 = 0
+        while i < n:
+            if self.tabs[i].tab_id == close_tab_id:
+                if self.tabs[i].pinned == BrowserFlag.On:
+                    return self.active_index
+                found_idx = i
+            i = i + 1
+        if found_idx < 0:
+            return self.active_index
+        if n == 1:
+            return self.close_tab_at(BrowserTabIndex(value: 0))
+        val (remaining, next_active_key) = keyed_tabs_close(self.to_common_tab_items(), self.active_tab_id(), close_tab_id)
+        var next_tabs: [BrowserTabItem] = []
+        var next_scrolls: [BrowserScrollOffset] = []
+        var next_active_idx: i32 = 0
+        var out_idx: i32 = 0
+        for item in remaining:
+            var src_i: i32 = 0
+            while src_i < n:
+                if self.tabs[src_i].tab_id == item.key:
+                    val is_act = item.key == next_active_key
+                    if is_act:
+                        next_active_idx = out_idx
+                    val orig = self.tabs[src_i]
+                    next_tabs.push(BrowserTabItem(
+                        tab_id: orig.tab_id,
+                        title: orig.title,
+                        url: orig.url,
+                        pinned: orig.pinned,
+                        active: if is_act: BrowserFlag.On else: BrowserFlag.Off
+                    ))
+                    next_scrolls.push(self.tab_scrolls[src_i])
+                    out_idx = out_idx + 1
+                    src_i = n
+                else:
+                    src_i = src_i + 1
+        self.tabs = next_tabs
+        self.tab_scrolls = next_scrolls
+        self.active_index = BrowserTabIndex(value: next_active_idx)
+        self.active_index
 
     fn active_tab_url() -> text:
         val idx = self.active_index.value
