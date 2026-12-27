@@ -73,9 +73,11 @@ use app.browser.browser_shell_panels.{
     recovery_tab_to_tab_item, suggest_address_completions
 }
 use app.browser.vulkan_delivery_telemetry.{VulkanFrameTelemetryRecord}
+use common.ui.chrome_layout.{HeaderSpec}
 use app.browser.gui_theme_v1.{
     BROWSER_DEFAULT_THEME_ID, BrowserChromePaletteV1, BrowserGuiThemeProfileV1,
-    resolve_browser_gui_theme_v1, apply_browser_gui_theme_to_engine_and_wm_v1
+    resolve_browser_gui_theme_v1, apply_browser_gui_theme_to_engine_and_wm_v1,
+    browser_project_trusted_header_spec_v1
 }
 use app.browser.navigation_controller.{
     BrowserNavigationController, browser_url_security_level,
@@ -2080,6 +2082,27 @@ impl BrowserShellSession:
 
     pub fn clipboard_text() -> text:
         self.local_clipboard
+
+    pub me set_gui_theme(theme_id: text, reduced_motion: BrowserFlag):
+        """Propagate any installed built-in or overlay GUI theme (e.g. `harbor_dark`)
+        across the live browser shell compositor and engine CSS media queries."""
+        self.compositor.set_theme(theme_id, reduced_motion)
+
+    pub fn trusted_header_spec(platform: text = "linux") -> HeaderSpec:
+        """Project this trusted browser shell session's navigation and keyed tab
+        identity into a `common.ui.chrome_layout.HeaderSpec`. Untrusted page
+        `<title>` and DOM content never enter the address bar or security badge."""
+        val nav = self.controller.state_summary()
+        val tab_cnt = BrowserMatchCount(value: self.tabs_find.tabs.len().to_i32())
+        browser_project_trusted_header_spec_v1(
+            nav,
+            self.tabs_find.active_tab_id(),
+            tab_cnt,
+            BrowserFlag.On,
+            BrowserFlag.Off,
+            BrowserFlag.Off,
+            platform
+        ).unwrap()
 
     pub me take_pending_clipboard_write() -> text?:
         if self.has_pending_clipboard_write == BrowserFlag.Off:

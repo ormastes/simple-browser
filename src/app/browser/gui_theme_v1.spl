@@ -24,7 +24,16 @@ use common.ui.theme_render_snapshot.{
     ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors,
     ThemeRenderSnapshot, theme_material_sha256
 }
+use common.ui.theme_manager.{ThemeManager}
+use common.ui.chrome_layout.{
+    HeaderSpec, HeaderItem, HeaderSlot, ChromeLayout,
+    WindowFrameMode, ChromeStyle, default_host_chrome_reservations,
+    header_min_target_px, compute_chrome_layout
+}
 use common.ui.theme_package_wire.{theme_package_install_wire_v1_encode}
+use std.nogc_sync_mut.ui.theme_package.{
+    list_registered_theme_ids, resolve_theme_alias, theme_package_render_snapshot
+}
 use common.ui.wm_chrome_theme.{
     WmChromeColors, wm_chrome_theme_defaults, wm_chrome_colors_css_override,
     apply_theme_render_snapshot_to_wm_chrome,
@@ -39,7 +48,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css
     simple_web_configure_media_preferences
 }
 use app.browser.browser_types.{
-    BrowserColorArgb, BrowserContrastMilli, BrowserFlag, BrowserFrameRevision
+    BrowserColorArgb, BrowserContrastMilli, BrowserFlag, BrowserFrameRevision,
+    BrowserMatchCount, BrowserNavigationStateSummary, BrowserSecurityLevel,
+    BrowserViewportExtent
 }
 
 pub val BROWSER_DEFAULT_THEME_ID: text = "liquid_dark"
@@ -92,23 +103,52 @@ fn _argb_to_rgb_hex(argb: u32) -> text:
         _hex_digit_upper(g >> 4) + _hex_digit_upper(g & 0xFu32) +
         _hex_digit_upper(b >> 4) + _hex_digit_upper(b & 0xFu32)
 
-fn _canonical_theme_id(raw_id: text) -> text:
-    val lo = raw_id.trim().lower()
-    if lo == "" or lo == "auto":
-        if active_wm_theme_snapshot_present():
-            val active = active_wm_theme_snapshot_unchecked()
-            if active.id != "":
-                return active.id
-        return BROWSER_DEFAULT_THEME_ID
-    if lo == "liquid" or lo == "liquid_dark" or lo == "simple_liquid_dark":
+fn _builtin_theme_ids() -> [text]:
+    [
+        "liquid_light",
+        "liquid_dark",
+        "aqua_light",
+        "aqua_dark",
+        "glass_light",
+        "glass_dark",
+        "fluid_light",
+        "fluid_dark",
+        "aetheric_dark"
+    ]
+
+fn _is_builtin_theme_id(id: text) -> bool:
+    for item in _builtin_theme_ids():
+        if item == id:
+            return true
+    false
+
+pub fn browser_installed_theme_ids_v1() -> [text]:
+    """Return all installed theme IDs: the 9 built-in canonical variants plus
+    any overlay packages discovered by `theme_package.list_registered_theme_ids()`
+    (such as `harbor_dark`)."""
+    var ids: [text] = []
+    for builtin in _builtin_theme_ids():
+        ids.push(builtin)
+    for reg in list_registered_theme_ids():
+        if reg != "" and not ids.contains(reg):
+            ids.push(reg)
+    ids
+
+pub fn browser_theme_manager_v1() -> ThemeManager:
+    """Create a `common.ui.theme_manager.ThemeManager` populated with all
+    installed built-in and overlay themes and `BROWSER_DEFAULT_THEME_ID` fallback."""
+    ThemeManager.new(browser_installed_theme_ids_v1(), BROWSER_DEFAULT_THEME_ID)
+
+fn _normalize_builtin_alias(lo: text) -> text:
+    if lo == "liquid" or lo == "liquid_dark" or lo == "simple_liquid_dark" or lo == "liquid_glass" or lo == "liquid_glass_dark":
         return "liquid_dark"
-    if lo == "liquid_light" or lo == "simple_liquid_light":
+    if lo == "liquid_light" or lo == "simple_liquid_light" or lo == "liquid_glass_light":
         return "liquid_light"
     if lo == "glass_light":
         return "glass_light"
     if lo == "glass_dark":
         return "glass_dark"
-    if lo == "fluid_light" or lo == "fluid" or lo == "light":
+    if lo == "fluid_light" or lo == "fluid" or lo == "light" or lo == "glass_obsidian_light":
         return "fluid_light"
     if lo == "fluid_dark":
         return "fluid_dark"
@@ -118,7 +158,34 @@ fn _canonical_theme_id(raw_id: text) -> text:
         return "aqua_dark"
     if lo == "aetheric_dark" or lo == "aetheric" or lo == "dark" or lo == "obsidian_dark" or lo == "glass_obsidian_dark":
         return "aetheric_dark"
+    ""
+
+fn _canonical_theme_id_with_installed(raw_id: text, extra_installed: [text]) -> text:
+    val lo = raw_id.trim().lower()
+    if lo == "" or lo == "auto" or lo == "system":
+        if active_wm_theme_snapshot_present():
+            val active = active_wm_theme_snapshot_unchecked()
+            if active.id != "":
+                return active.id
+        return BROWSER_DEFAULT_THEME_ID
+    val builtin = _normalize_builtin_alias(lo)
+    if builtin != "":
+        return builtin
+    val aliased = resolve_theme_alias(lo).trim().lower()
+    val aliased_builtin = _normalize_builtin_alias(aliased)
+    if aliased_builtin != "":
+        return aliased_builtin
+    val candidate = if aliased != "": aliased else: lo
+    if active_wm_theme_snapshot_present():
+        val active = active_wm_theme_snapshot_unchecked()
+        if active.id == candidate:
+            return candidate
+    if browser_installed_theme_ids_v1().contains(candidate) or extra_installed.contains(candidate):
+        return candidate
     BROWSER_DEFAULT_THEME_ID
+
+fn _canonical_theme_id(raw_id: text) -> text:
+    _canonical_theme_id_with_installed(raw_id, [])
 
 fn _aqua_light_render_snapshot() -> ThemeRenderSnapshot:
     val colors = wm_chrome_theme_defaults()
@@ -333,6 +400,22 @@ fn _liquid_light_render_snapshot() -> ThemeRenderSnapshot:
         semantic: ThemeSemanticColors()
     )
 
+fn _retag_snapshot_id(base: ThemeRenderSnapshot, custom_id: text) -> ThemeRenderSnapshot:
+    ThemeRenderSnapshot(
+        id: custom_id,
+        family_id: base.family_id,
+        source_reference: base.source_reference,
+        source_manifest_sha256: base.source_manifest_sha256,
+        material_sha256: base.material_sha256,
+        composed_css: base.composed_css,
+        background_rgba: base.background_rgba,
+        foreground_rgba: base.foreground_rgba,
+        accent_rgba: base.accent_rgba,
+        material: base.material,
+        semantic: base.semantic,
+        chrome: base.chrome
+    )
+
 fn _snapshot_for_canonical_id(canonical_id: text) -> ThemeRenderSnapshot:
     if canonical_id == "liquid_dark":
         return liquid_dark_theme_render_snapshot()
@@ -350,26 +433,61 @@ fn _snapshot_for_canonical_id(canonical_id: text) -> ThemeRenderSnapshot:
         return glass_dark_theme_render_snapshot()
     if canonical_id == "glass_light":
         return glass_light_theme_render_snapshot()
-    aetheric_dark_theme_render_snapshot()
+    if canonical_id == "aetheric_dark":
+        return aetheric_dark_theme_render_snapshot()
+    if active_wm_theme_snapshot_present():
+        val active = active_wm_theme_snapshot_unchecked()
+        if active.id == canonical_id:
+            return active
+    if list_registered_theme_ids().contains(canonical_id):
+        val pkg_snap = theme_package_render_snapshot(canonical_id)
+        if pkg_snap.family_id != "":
+            return pkg_snap
+    if canonical_id.ends_with("_light"):
+        return _retag_snapshot_id(liquid_light_theme_render_snapshot(), canonical_id)
+    _retag_snapshot_id(liquid_dark_theme_render_snapshot(), canonical_id)
 
-fn _scheme_for_id(canonical_id: text) -> text:
+fn _is_light_argb(argb: u32) -> bool:
+    val r = ((argb >> 16) & 0xFFu32).to_i64()
+    val g = ((argb >> 8) & 0xFFu32).to_i64()
+    val b = (argb & 0xFFu32).to_i64()
+    ((r * 299) + (g * 587) + (b * 114)) >= 128000
+
+fn _scheme_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapshot) -> text:
     if canonical_id == "fluid_light" or canonical_id == "liquid_light" or canonical_id == "aqua_light" or canonical_id == "glass_light":
+        return "light"
+    if canonical_id == "fluid_dark" or canonical_id == "liquid_dark" or canonical_id == "aqua_dark" or canonical_id == "glass_dark" or canonical_id == "aetheric_dark":
+        return "dark"
+    if snapshot.composed_css.contains("--ui-color-scheme: light"):
+        return "light"
+    if snapshot.composed_css.contains("--ui-color-scheme: dark"):
+        return "dark"
+    if canonical_id.ends_with("_light"):
+        return "light"
+    if canonical_id.ends_with("_dark"):
+        return "dark"
+    if _is_light_argb(snapshot.material.solid_fallback_rgba):
         return "light"
     "dark"
 
-fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapshot) -> BrowserChromePaletteV1:
+fn _non_transparent_or(primary: u32, fallback: u32) -> u32:
+    if primary != 0u32:
+        return primary | 0xFF000000u32
+    fallback
+
+fn _chrome_palette_for_snapshot(canonical_id: text, scheme: text, snapshot: ThemeRenderSnapshot) -> BrowserChromePaletteV1:
     val mat = snapshot.material
     val sem = snapshot.semantic
-    if _scheme_for_id(canonical_id) == "light":
-        # VS Code Light Modern (`aqua_light`) vs Linear Pearl Glass (`liquid_light`) vs neutral Fluid
-        val surface = if canonical_id == "aqua_light": 0xFFF8F8F8u32 elif canonical_id == "liquid_light": 0xFFF3F4F7u32 else: 0xFFF5F8FDu32
-        val btn_bg = if canonical_id == "aqua_light": 0xFFF3F3F3u32 elif canonical_id == "liquid_light": 0xFFF7F8FAu32 else: 0xFFE8F0FCu32
-        val btn_hover = if canonical_id == "aqua_light": 0xFFE8E8E8u32 elif canonical_id == "liquid_light": 0xFFEFF1F5u32 else: 0xFFD4E4FAu32
-        val border = if canonical_id == "aqua_light": 0xFFCECECEu32 elif canonical_id == "liquid_light": 0xFFD8DCE3u32 else: 0xFFC2D2E8u32
-        val bbar_bg = if canonical_id == "aqua_light": 0xFFF8F8F8u32 elif canonical_id == "liquid_light": 0xFFF3F4F7u32 else: 0xFFEEF4FCu32
-        val well_bg = 0xFFFFFFFFu32
-        val accent = if canonical_id == "aqua_light": 0xFF005FB8u32 elif canonical_id == "liquid_light": 0xFF3B46B8u32 else: snapshot.accent_rgba
-        val dim_txt = if canonical_id == "aqua_light": 0xFF57606Au32 elif canonical_id == "liquid_light": 0xFF555B66u32 else: 0xFF3A4760u32
+    if scheme == "light":
+        val is_builtin_light = _is_builtin_theme_id(canonical_id)
+        val surface = if canonical_id == "aqua_light": 0xFFF8F8F8u32 elif canonical_id == "liquid_light": 0xFFF3F4F7u32 elif is_builtin_light: 0xFFF5F8FDu32 else: _non_transparent_or(mat.active_title_fill_rgba, 0xFFF3F4F7u32)
+        val btn_bg = if canonical_id == "aqua_light": 0xFFF3F3F3u32 elif canonical_id == "liquid_light": 0xFFF7F8FAu32 elif is_builtin_light: 0xFFE8F0FCu32 else: _non_transparent_or(mat.window_fill_rgba, 0xFFF7F8FAu32)
+        val btn_hover = if canonical_id == "aqua_light": 0xFFE8E8E8u32 elif canonical_id == "liquid_light": 0xFFEFF1F5u32 elif is_builtin_light: 0xFFD4E4FAu32 else: _non_transparent_or(mat.inactive_title_fill_rgba, 0xFFEFF1F5u32)
+        val border = if canonical_id == "aqua_light": 0xFFCECECEu32 elif canonical_id == "liquid_light": 0xFFD8DCE3u32 elif is_builtin_light: 0xFFC2D2E8u32 else: _non_transparent_or(mat.border_rgba, 0xFFD8DCE3u32)
+        val bbar_bg = if canonical_id == "aqua_light": 0xFFF8F8F8u32 elif canonical_id == "liquid_light": 0xFFF3F4F7u32 elif is_builtin_light: 0xFFEEF4FCu32 else: surface
+        val well_bg = if is_builtin_light: 0xFFFFFFFFu32 else: _non_transparent_or(mat.solid_fallback_rgba, 0xFFFFFFFFu32)
+        val accent = if canonical_id == "aqua_light": 0xFF005FB8u32 elif canonical_id == "liquid_light": 0xFF3B46B8u32 else: _non_transparent_or(snapshot.accent_rgba, 0xFF3B46B8u32)
+        val dim_txt = if canonical_id == "aqua_light": 0xFF57606Au32 elif canonical_id == "liquid_light": 0xFF555B66u32 elif is_builtin_light: 0xFF3A4760u32 else: _non_transparent_or(mat.secondary_text_rgba, 0xFF555B66u32)
         val int_badge = if canonical_id == "aqua_light": 0xFFE4E6F1u32 elif canonical_id == "liquid_light": 0xFFE8EBF6u32 else: 0xFFDCEAFBu32
         return BrowserChromePaletteV1(
             chrome_bg: _c(surface),
@@ -377,33 +495,34 @@ fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapsho
             btn_bg: _c(btn_bg),
             btn_hover: _c(btn_hover),
             btn_disabled: _c(surface),
-            addr_bg: _c(0xFFFFFFFFu32),
+            addr_bg: _c(well_bg),
             addr_focused_border: _c(accent),
-            text_primary: _c(mat.text_rgba),
+            text_primary: _c(_non_transparent_or(mat.text_rgba, 0xFF111318u32)),
             text_dim: _c(dim_txt),
             badge_internal: _c(int_badge),
             badge_secure: _c(0xFFDDF4E4u32),
             badge_insecure: _c(0xFFFEF3C7u32),
             badge_blocked: _c(0xFFFEE2E2u32),
             bookmark_bar_bg: _c(bbar_bg),
-            bookmark_pill_bg: _c(0xFFFFFFFFu32),
+            bookmark_pill_bg: _c(well_bg),
             bookmark_star_active: _c(0xFFD97706u32),
             content_fallback_bg: _c(well_bg)
         )
-    # Dark palettes: VS Code Dark Modern (`aqua_dark`) vs Linear Obsidian Glass (`liquid_dark`) vs Fluid/Aetheric
+    # Dark palettes: built-in presets + dynamic ThemeRenderSnapshot projection for overlay themes (e.g. harbor_dark)
+    val is_builtin_dark = _is_builtin_theme_id(canonical_id)
     val is_liquid_dark = canonical_id == "liquid_dark"
     val is_aqua_dark = canonical_id == "aqua_dark"
     val is_fluid_dark = canonical_id == "fluid_dark"
-    val chrome_bg = if is_liquid_dark: 0xFF101217u32 elif is_aqua_dark: 0xFF181818u32 elif is_fluid_dark: 0xFF101828u32 else: 0xFF161B22u32
-    val border = if is_liquid_dark: 0xFF232730u32 elif is_aqua_dark: 0xFF3C3C3Cu32 elif is_fluid_dark: 0xFF283A56u32 else: 0xFF30363Du32
-    val btn_bg = if is_liquid_dark: 0xFF1A1D24u32 elif is_aqua_dark: 0xFF252526u32 elif is_fluid_dark: 0xFF1B273Bu32 else: 0xFF21262Du32
-    val btn_hover = if is_liquid_dark: 0xFF20242Du32 elif is_aqua_dark: 0xFF2A2D2Eu32 elif is_fluid_dark: 0xFF263752u32 else: 0xFF30363Du32
-    val addr_bg = if is_liquid_dark: 0xFF14161Bu32 elif is_aqua_dark: 0xFF1E1E1Eu32 elif is_fluid_dark: 0xFF0A101Au32 else: 0xFF0D1117u32
-    val bbar_bg = if is_liquid_dark: 0xFF101217u32 elif is_aqua_dark: 0xFF181818u32 elif is_fluid_dark: 0xFF0D1524u32 else: 0xFF12171Eu32
-    val dim_txt = if is_liquid_dark: 0xFF9BA1ABu32 elif is_aqua_dark: 0xFF9D9D9Du32 else: 0xFFA8BAD6u32
-    val dark_accent = if is_liquid_dark: 0xFF9BA8FFu32 elif is_aqua_dark: 0xFF0078D4u32 else: snapshot.accent_rgba
+    val chrome_bg = if is_liquid_dark: 0xFF101217u32 elif is_aqua_dark: 0xFF181818u32 elif is_fluid_dark: 0xFF101828u32 elif is_builtin_dark: 0xFF161B22u32 else: _non_transparent_or(mat.active_title_fill_rgba, 0xFF101828u32)
+    val border = if is_liquid_dark: 0xFF232730u32 elif is_aqua_dark: 0xFF3C3C3Cu32 elif is_fluid_dark: 0xFF283A56u32 elif is_builtin_dark: 0xFF30363Du32 else: _non_transparent_or(mat.border_rgba, 0xFF283A56u32)
+    val btn_bg = if is_liquid_dark: 0xFF1A1D24u32 elif is_aqua_dark: 0xFF252526u32 elif is_fluid_dark: 0xFF1B273Bu32 elif is_builtin_dark: 0xFF21262Du32 else: _non_transparent_or(mat.window_fill_rgba, 0xFF1B273Bu32)
+    val btn_hover = if is_liquid_dark: 0xFF20242Du32 elif is_aqua_dark: 0xFF2A2D2Eu32 elif is_fluid_dark: 0xFF263752u32 elif is_builtin_dark: 0xFF30363Du32 else: _non_transparent_or(mat.inactive_title_fill_rgba, 0xFF263752u32)
+    val addr_bg = if is_liquid_dark: 0xFF14161Bu32 elif is_aqua_dark: 0xFF1E1E1Eu32 elif is_fluid_dark: 0xFF0A101Au32 elif is_builtin_dark: 0xFF0D1117u32 else: _non_transparent_or(mat.solid_fallback_rgba, 0xFF0D1624u32)
+    val bbar_bg = if is_liquid_dark: 0xFF101217u32 elif is_aqua_dark: 0xFF181818u32 elif is_fluid_dark: 0xFF0D1524u32 elif is_builtin_dark: 0xFF12171Eu32 else: chrome_bg
+    val dim_txt = if is_liquid_dark: 0xFF9BA1ABu32 elif is_aqua_dark: 0xFF9D9D9Du32 elif is_builtin_dark: 0xFFA8BAD6u32 else: _non_transparent_or(mat.secondary_text_rgba, 0xFFA8BAD6u32)
+    val dark_accent = if is_liquid_dark: 0xFF9BA8FFu32 elif is_aqua_dark: 0xFF0078D4u32 else: _non_transparent_or(snapshot.accent_rgba, 0xFF62C6FFu32)
     val int_badge = if is_liquid_dark: 0xFF1D2235u32 else: 0xFF094771u32
-    val dark_well = if is_liquid_dark: 0xFF14161Bu32 elif is_aqua_dark: 0xFF1F1F1Fu32 else: mat.solid_fallback_rgba
+    val dark_well = if is_liquid_dark: 0xFF14161Bu32 elif is_aqua_dark: 0xFF1F1F1Fu32 else: _non_transparent_or(mat.solid_fallback_rgba, 0xFF0D1624u32)
     BrowserChromePaletteV1(
         chrome_bg: _c(chrome_bg),
         border: _c(border),
@@ -412,7 +531,7 @@ fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapsho
         btn_disabled: _c(chrome_bg),
         addr_bg: _c(addr_bg),
         addr_focused_border: _c(dark_accent),
-        text_primary: _c(mat.text_rgba),
+        text_primary: _c(_non_transparent_or(mat.text_rgba, 0xFFEDEDEFu32)),
         text_dim: _c(dim_txt),
         badge_internal: _c(int_badge),
         badge_secure: _c(0xFF166534u32),
@@ -420,7 +539,7 @@ fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapsho
         badge_blocked: _c(0xFF991B1Bu32),
         bookmark_bar_bg: _c(bbar_bg),
         bookmark_pill_bg: _c(btn_bg),
-        bookmark_star_active: _c(sem.warning_rgba),
+        bookmark_star_active: _c(_non_transparent_or(sem.warning_rgba, 0xFFF59E0Bu32)),
         content_fallback_bg: _c(dark_well)
     )
 
@@ -493,15 +612,17 @@ fn _build_root_attrs(
         "\" data-wm-theme-fg=\"" + fg_hex + "\" data-wm-theme-fallback=\"" + fb_hex +
         "\" data-wm-theme-material-mode=\"" + mat_mode + "\" data-color-scheme=\"" + scheme + "\""
 
-pub fn resolve_browser_gui_theme_v1(requested_theme_id: text, reduced_motion: BrowserFlag) -> BrowserGuiThemeProfileV1:
-    """Resolve a requested theme id (`fluid_light`, `fluid_dark`, `aetheric_dark`,
-    `aqua_light`, aliases, or `auto`) into a deterministic GUI theme profile."""
-    val canonical_id = _canonical_theme_id(requested_theme_id)
+fn _resolve_browser_gui_theme_with_installed_v1(
+    requested_theme_id: text,
+    reduced_motion: BrowserFlag,
+    extra_installed: [text]
+) -> BrowserGuiThemeProfileV1:
+    val canonical_id = _canonical_theme_id_with_installed(requested_theme_id, extra_installed)
     val snapshot = _snapshot_for_canonical_id(canonical_id)
-    val scheme = _scheme_for_id(canonical_id)
-    val palette = _chrome_palette_for_snapshot(canonical_id, snapshot)
+    val scheme = _scheme_for_snapshot(canonical_id, snapshot)
+    val palette = _chrome_palette_for_snapshot(canonical_id, scheme, snapshot)
     val mat_mode = if snapshot.material.backdrop_blur_px > 0: "glass" else: "solid"
-    val contrast = snapshot.material.fallback_contrast_milli.to_i64()
+    val contrast = if snapshot.material.fallback_contrast_milli > 0u32: snapshot.material.fallback_contrast_milli.to_i64() else: 7000
     val css = _build_composed_chrome_css(canonical_id, scheme, palette, snapshot)
     val root_attrs = _build_root_attrs(canonical_id, scheme, palette, snapshot)
     BrowserGuiThemeProfileV1(
@@ -518,6 +639,22 @@ pub fn resolve_browser_gui_theme_v1(requested_theme_id: text, reduced_motion: Br
         root_theme_attrs: root_attrs,
         snapshot: snapshot
     )
+
+pub fn resolve_browser_gui_theme_v1(requested_theme_id: text, reduced_motion: BrowserFlag) -> BrowserGuiThemeProfileV1:
+    """Resolve any installed built-in or overlay theme id (all 9 built-in
+    variants, `harbor_dark`, aliases, or `auto`) into a deterministic GUI theme profile."""
+    _resolve_browser_gui_theme_with_installed_v1(requested_theme_id, reduced_motion, [])
+
+pub fn resolve_browser_gui_theme_from_manager_v1(
+    manager: ThemeManager,
+    surface_id: text
+) -> BrowserGuiThemeProfileV1:
+    """Resolve the effective browser GUI theme for `surface_id` through
+    `common.ui.theme_manager.ThemeManager` (honoring preview, surface overrides
+    without mutating desktop preferences, accessibility reduced-motion, and fallback)."""
+    val sel = manager.resolve_for_surface(surface_id)
+    val reduced = if sel.reduced_motion: BrowserFlag.On else: BrowserFlag.Off
+    _resolve_browser_gui_theme_with_installed_v1(sel.effective_theme_id, reduced, manager.list_themes())
 
 pub fn apply_browser_gui_theme_to_engine_and_wm_v1(
     requested_theme_id: text,
@@ -551,3 +688,179 @@ pub fn verify_browser_worker_theme_wire_v1(
     if not hosted_theme_ready_payload_matches(revision.value, wire_text, ready_payload):
         return Err("worker-theme-ready-mismatch")
     Ok(ready_payload)
+
+# =========================================================================
+# Trusted Browser Shell Address Identity & HeaderSpec Projection (Section 6 & 11)
+# =========================================================================
+
+pub struct BrowserTrustedAddressIdentityV1:
+    committed_url: text
+    display_address: text
+    security_level: BrowserSecurityLevel
+    security_badge_label: text
+    active_tab_key: text
+    trusted_shell_owner: BrowserFlag
+
+pub fn browser_trusted_address_identity_v1(
+    nav: BrowserNavigationStateSummary,
+    active_tab_key: text,
+    trusted_shell_owner: BrowserFlag
+) -> Result<BrowserTrustedAddressIdentityV1, text>:
+    """Build the trusted address-bar identity strictly from the trusted browser
+    shell's navigation summary and keyed tab ID, refusing untrusted page callers
+    and ignoring untrusted page `<title>` / DOM content."""
+    if trusted_shell_owner == BrowserFlag.Off:
+        return Err("untrusted-page-cannot-supply-address-bar")
+    val safe_committed = if nav.current_url != "": nav.current_url else: "simple://home"
+    val safe_display = if nav.address_draft != "": nav.address_draft else: safe_committed
+    val safe_tab_key = if active_tab_key != "": active_tab_key else: "tab-1"
+    Ok(BrowserTrustedAddressIdentityV1(
+        committed_url: safe_committed,
+        display_address: safe_display,
+        security_level: nav.security_level,
+        security_badge_label: nav.security_badge_label,
+        active_tab_key: safe_tab_key,
+        trusted_shell_owner: BrowserFlag.On
+    ))
+
+pub fn browser_project_trusted_header_spec_v1(
+    nav: BrowserNavigationStateSummary,
+    active_tab_key: text,
+    tab_count: BrowserMatchCount,
+    trusted_shell_owner: BrowserFlag,
+    touch: BrowserFlag,
+    rtl: BrowserFlag,
+    platform: text
+) -> Result<HeaderSpec, text>:
+    """Project trusted browser navigation + keyed tab state into a canonical
+    `common.ui.chrome_layout.HeaderSpec`. Rejects untrusted page callers
+    (`trusted_shell_owner == BrowserFlag.Off`) so page markup can never supply
+    or spoof the address bar or security badge."""
+    val identity = browser_trusted_address_identity_v1(nav, active_tab_key, trusted_shell_owner)?
+    val is_touch = touch == BrowserFlag.On
+    val is_rtl = rtl == BrowserFlag.On
+    val min_t = header_min_target_px(is_touch, platform)
+    val count_num = if tab_count.value > 0: tab_count.value else: 1
+    val tabs_label = "{identity.active_tab_key} ({count_num})"
+    val addr_focused = nav.address_focused == BrowserFlag.On
+    val items: [HeaderItem] = [
+        HeaderItem(
+            id: "nav_back",
+            slot: HeaderSlot.LeadingNav,
+            label: "Back",
+            action: "browser.back",
+            preferred_width: min_t,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 95,
+            collapsible: false,
+            interactive: true,
+            disabled: nav.can_go_back == BrowserFlag.Off,
+            focused: false,
+            aria_label: "Back"
+        ),
+        HeaderItem(
+            id: "nav_forward",
+            slot: HeaderSlot.LeadingNav,
+            label: "Forward",
+            action: "browser.forward",
+            preferred_width: min_t,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 94,
+            collapsible: true,
+            interactive: true,
+            disabled: nav.can_go_forward == BrowserFlag.Off,
+            focused: false,
+            aria_label: "Forward"
+        ),
+        HeaderItem(
+            id: "browser_tabs",
+            slot: HeaderSlot.DocumentTabs,
+            label: tabs_label,
+            action: "browser.tabs.switch",
+            preferred_width: 180,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 88,
+            collapsible: true,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            aria_label: "Browser tabs"
+        ),
+        HeaderItem(
+            id: "security_badge",
+            slot: HeaderSlot.TitleStatus,
+            label: identity.security_badge_label,
+            action: "browser.security.inspect",
+            preferred_width: 68,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 99,
+            collapsible: false,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            aria_label: "Origin security: " + identity.security_badge_label
+        ),
+        HeaderItem(
+            id: "trusted_address_bar",
+            slot: HeaderSlot.FlexibleField,
+            label: identity.display_address,
+            action: "browser.address.focus",
+            preferred_width: 240,
+            min_width: 120,
+            compact_width: min_t,
+            priority: 98,
+            collapsible: true,
+            interactive: true,
+            disabled: false,
+            focused: addr_focused,
+            aria_label: "Trusted address bar: " + identity.committed_url
+        ),
+        HeaderItem(
+            id: "new_tab",
+            slot: HeaderSlot.TrailingAction,
+            label: "New Tab",
+            action: "browser.tabs.new",
+            preferred_width: min_t,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 85,
+            collapsible: true,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            aria_label: "Open new tab"
+        )
+    ]
+    Ok(HeaderSpec(
+        title: "Simple Browser - " + identity.committed_url,
+        items: items,
+        edge_pad: 8,
+        item_gap: 8,
+        min_drag_width: 64,
+        touch: is_touch,
+        rtl: is_rtl,
+        platform: platform
+    ))
+
+pub fn browser_compute_trusted_header_chrome_layout_v1(
+    extent: BrowserViewportExtent,
+    frame_mode: WindowFrameMode,
+    style: ChromeStyle,
+    spec: HeaderSpec
+) -> ChromeLayout:
+    """Compute canonical `common.ui.chrome_layout.ChromeLayout` for the trusted
+    browser `HeaderSpec`."""
+    compute_chrome_layout(
+        extent.width.value,
+        extent.height.value,
+        frame_mode,
+        style,
+        spec,
+        default_host_chrome_reservations(0, 138, 38, true, true),
+        1000,
+        1
+    )

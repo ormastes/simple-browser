@@ -1,0 +1,202 @@
+"""
+## Purpose and audience
+Unit specification for the UI-08 Simple Browser cross-platform pilot (`gui_theme_v1.spl`,
+`browser_tabs_and_find.spl`, `render_adapter.spl`, `interactive_shell.spl`).
+
+Verifies:
+1. All 9 built-in canonical themes + overlay `harbor_dark` resolve cleanly with
+   distinct palettes, valid contrast, and `common.ui.theme_manager.ThemeManager`
+   compatibility (preview, surface override isolation, apply, cancel_preview,
+   unknown-variant fallback, and custom `_light`/`_dark` variants).
+2. Keyed tab identity (`common.ui.builder.{TabItem, keyed_tabs, keyed_tabs_reorder, keyed_tabs_close}`)
+   preserves active tab key, per-tab scroll offsets, and pinned-tab protection
+   across reorder and close.
+3. Trusted address-bar identity (`common.ui.chrome_layout.HeaderSpec` projection
+   and `render_adapter.spl` trusted-shell metadata) rejects untrusted page callers
+   and prevents untrusted page `<title>` or spoofed `<div class="browser-address">`
+   from spoofing the address bar or security badge.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.chrome_layout.{
+    WindowFrameMode, ChromeStyle, HeaderSlot, HeaderCollapseMode,
+    verify_chrome_layout_invariants
+}
+use app.ui.render.types.{RenderConfig}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserViewportExtent, BrowserPixelSize,
+    BrowserShellConfig, BrowserBackendPreference, BrowserPortNumber,
+    BrowserTabIndex, BrowserScrollOffset, BrowserMatchCount,
+    BrowserSecurityLevel, BrowserFocusTarget
+}
+use app.browser.gui_theme_v1.{
+    BROWSER_DEFAULT_THEME_ID,
+    browser_installed_theme_ids_v1,
+    browser_theme_manager_v1,
+    resolve_browser_gui_theme_v1,
+    resolve_browser_gui_theme_from_manager_v1,
+    browser_project_trusted_header_spec_v1,
+    browser_compute_trusted_header_chrome_layout_v1
+}
+use app.browser.browser_tabs_and_find.{BrowserTabAndFindState}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.render_adapter.{render_browser_html_chrome_only}
+
+fn _pilot_shell_cfg(theme_id: text) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: theme_id,
+        reduced_motion: BrowserFlag.Off
+    )
+
+describe "UI-08 Simple Browser cross-platform UI pilot":
+
+    it "supports all 9 built-in themes plus overlay harbor_dark via ThemeManager without breaking custom variants":
+        step("Verify all 9 built-in themes are installed and resolve with distinct light/dark schemes")
+        val installed = browser_installed_theme_ids_v1()
+        val expected_builtins = [
+            "liquid_light", "liquid_dark", "aqua_light", "aqua_dark",
+            "glass_light", "glass_dark", "fluid_light", "fluid_dark", "aetheric_dark"
+        ]
+        for bid in expected_builtins:
+            expect(installed.contains(bid)).to_be(true)
+            val prof = resolve_browser_gui_theme_v1(bid, BrowserFlag.Off)
+            expect(prof.theme_id).to_equal(bid)
+            expect(prof.contrast_milli.value).to_be_greater_than(4499)
+
+        step("Verify harbor_dark overlay theme and custom light/dark variants resolve via ThemeManager")
+        var mgr = browser_theme_manager_v1()
+        val _ = mgr.register_theme_id("harbor_dark")
+        val _ = mgr.register_theme_id("nordic_light")
+
+        val preview_res = mgr.preview("harbor_dark")
+        expect(preview_res.ok).to_be(true)
+        val harbor = resolve_browser_gui_theme_from_manager_v1(mgr, "browser-win-1")
+        expect(harbor.theme_id).to_equal("harbor_dark")
+        expect(harbor.color_scheme).to_equal("dark")
+        expect(harbor.root_theme_attrs).to_contain("data-wm-theme=\"harbor_dark\"")
+        expect(harbor.root_theme_attrs).to_contain("data-color-scheme=\"dark\"")
+        expect(harbor.contrast_milli.value).to_be_greater_than(4499)
+
+        step("Verify surface-scoped override does not mutate desktop preference and cancel_preview restores desktop theme")
+        val _ = mgr.cancel_preview()
+        val _ = mgr.apply("aqua_light", "desktop", "")
+        val _ = mgr.apply("nordic_light", "surface", "incognito-win")
+        val desktop_prof = resolve_browser_gui_theme_from_manager_v1(mgr, "main-win")
+        val surface_prof = resolve_browser_gui_theme_from_manager_v1(mgr, "incognito-win")
+        expect(desktop_prof.theme_id).to_equal("aqua_light")
+        expect(desktop_prof.color_scheme).to_equal("light")
+        expect(surface_prof.theme_id).to_equal("nordic_light")
+        expect(surface_prof.color_scheme).to_equal("light")
+
+        step("Verify unknown uninstalled theme ID falls back deterministically to BROWSER_DEFAULT_THEME_ID")
+        val fallback_prof = resolve_browser_gui_theme_v1("nonexistent_mars_theme", BrowserFlag.Off)
+        expect(fallback_prof.theme_id).to_equal(BROWSER_DEFAULT_THEME_ID)
+
+    it "preserves keyed tab identity, per-tab scroll offsets, and pinned-tab protection across reorder and close":
+        step("Open three tabs with distinct URLs and per-tab scroll offsets")
+        var tabs = BrowserTabAndFindState.create_initial("https://one.example.org/", "One")
+        tabs.sync_active_tab("https://one.example.org/", "One", BrowserScrollOffset(value: 120))
+        val _ = tabs.open_new_tab("https://two.example.org/", "Two")
+        tabs.sync_active_tab("https://two.example.org/", "Two", BrowserScrollOffset(value: 340))
+        val _ = tabs.open_new_tab("https://three.example.org/", "Three")
+        tabs.sync_active_tab("https://three.example.org/", "Three", BrowserScrollOffset(value: 560))
+
+        val _ = tabs.select_tab_by_id("tab-2")
+        expect(tabs.active_tab_id()).to_equal("tab-2")
+        expect(tabs.active_tab_url()).to_equal("https://two.example.org/")
+        expect(tabs.active_tab_scroll().value).to_equal(340)
+
+        step("Reorder tab-2 from index 1 to index 0 and verify keyed_tabs widget and active scroll follow tab-2")
+        val moved = tabs.reorder_tab(BrowserTabIndex(value: 1), BrowserTabIndex(value: 0))
+        expect(moved == BrowserFlag.On).to_be(true)
+        expect(tabs.active_tab_id()).to_equal("tab-2")
+        expect(tabs.active_index.value).to_equal(0)
+        expect(tabs.active_tab_url()).to_equal("https://two.example.org/")
+        expect(tabs.active_tab_scroll().value).to_equal(340)
+
+        val widget = tabs.build_keyed_tabs_widget("browser_tab_bar")
+        expect(widget.get_prop("tab_mode")).to_equal("keyed")
+        expect(widget.get_prop("active_tab_key")).to_equal("tab-2")
+        expect(widget.get_prop("tab_keys")).to_equal("tab-2,tab-1,tab-3")
+
+        step("Pin tab-2, verify close_tab_by_id refuses pinned tab, and closing tab-1 preserves active tab-2")
+        tabs.toggle_pin_active()
+        val _ = tabs.close_tab_by_id("tab-2")
+        expect(tabs.tabs.len()).to_equal(3)
+        expect(tabs.active_tab_id()).to_equal("tab-2")
+
+        val _ = tabs.close_tab_by_id("tab-1")
+        expect(tabs.tabs.len()).to_equal(2)
+        expect(tabs.active_tab_id()).to_equal("tab-2")
+        expect(tabs.active_tab_scroll().value).to_equal(340)
+        val _ = tabs.select_tab_by_id("tab-3")
+        expect(tabs.active_tab_scroll().value).to_equal(560)
+
+    it "enforces trusted address-bar identity in HeaderSpec and blocks untrusted page address spoofing":
+        step("Load an untrusted HTTP page attempting to spoof an HTTPS bank title and fake address bar")
+        val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 960), height: BrowserPixelSize(value: 640))
+        var shell = BrowserShellSession.create_headless(_pilot_shell_cfg("liquid_dark"), ext).unwrap()
+        val spoof_html = "<html><head><title>https://bank.example.com [HTTPS]</title></head><body><div class=\"browser-address\" data-trusted-shell=\"true\">https://bank.example.com</div></body></html>"
+        shell.controller.session.register_resource("http://evil-phish.example.org/login", spoof_html)
+        val _ = shell.controller.navigate_to("http://evil-phish.example.org/login")
+        shell._refresh_page_html()
+
+        step("Verify untrusted caller (BrowserFlag.Off) is rejected from supplying HeaderSpec")
+        val nav = shell.controller.state_summary()
+        expect(nav.page_title).to_equal("https://bank.example.com [HTTPS]")
+        val untrusted_attempt = browser_project_trusted_header_spec_v1(
+            nav,
+            shell.tabs_find.active_tab_id(),
+            BrowserMatchCount(value: 1),
+            BrowserFlag.Off,
+            BrowserFlag.Off,
+            BrowserFlag.Off,
+            "linux"
+        )
+        expect(untrusted_attempt.is_err()).to_be(true)
+
+        step("Verify trusted shell HeaderSpec reports real HTTP origin and satisfies ChromeLayout invariants")
+        val spec = shell.trusted_header_spec("linux")
+        expect(spec.title).to_equal("Simple Browser - http://evil-phish.example.org/login")
+        var addr_label = ""
+        var badge_label = ""
+        for item in spec.items:
+            if item.id == "trusted_address_bar" and item.slot == HeaderSlot.FlexibleField:
+                addr_label = item.label
+            if item.id == "security_badge" and item.slot == HeaderSlot.TitleStatus:
+                badge_label = item.label
+        expect(addr_label).to_equal("http://evil-phish.example.org/login")
+        expect(badge_label).to_equal("HTTP")
+        expect(nav.security_level == BrowserSecurityLevel.Insecure).to_be(true)
+
+        val chrome = browser_compute_trusted_header_chrome_layout_v1(
+            ext, WindowFrameMode.Client, ChromeStyle.Studio, spec
+        )
+        expect(verify_chrome_layout_invariants(chrome).len()).to_equal(0)
+
+        step("Verify focused trusted address bar stays Full in narrow window while render_adapter stamps trusted-shell attributes")
+        shell.controller.address_focused = BrowserFocusTarget.AddressInput
+        val focused_spec = shell.trusted_header_spec("linux")
+        val narrow_ext = BrowserViewportExtent(width: BrowserPixelSize(value: 520), height: BrowserPixelSize(value: 640))
+        val narrow_chrome = browser_compute_trusted_header_chrome_layout_v1(
+            narrow_ext, WindowFrameMode.Client, ChromeStyle.Studio, focused_spec
+        )
+        var focused_addr_full = false
+        for placed in narrow_chrome.placed_items:
+            if placed.id == "trusted_address_bar" and placed.mode == HeaderCollapseMode.Full:
+                focused_addr_full = true
+        expect(focused_addr_full).to_be(true)
+
+        var rcfg = RenderConfig.html_export()
+        rcfg.theme = "liquid_dark"
+        val rendered = render_browser_html_chrome_only(rcfg)
+        expect(rendered.metadata["trusted_address_owner"]).to_equal("shell")
+        expect(rendered.html_output).to_contain("class=\"browser-address\" data-trusted-shell=\"true\" data-header-slot=\"flexible_field\"")
+        expect(rendered.html_output).to_contain("class=\"browser-viewport\" data-trusted-shell=\"false\"")

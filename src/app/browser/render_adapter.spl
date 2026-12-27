@@ -570,21 +570,24 @@ pub fn browser_render_session_document_with_backend_images(
     )
 
 fn browser_chrome_html_with_theme(url: text, profile: BrowserGuiThemeProfileV1, proof_text: text) -> text:
-    """Tab strip + address bar wrapping the loaded page's real content with theme attributes."""
+    """Tab strip + address bar wrapping the loaded page's real content with theme attributes.
+    Stamps trusted shell ownership on chrome controls so untrusted page content
+    in `.browser-viewport` can never supply or spoof the address bar."""
     val badge = html_escape(browser_security_badge_label(url))
+    val escaped_url = html_escape(url)
     var h = ""
-    h = "{h}<div class=\"browser-container\" " + profile.root_theme_attrs + ">\n"
-    h = "{h}  <div class=\"browser-tabstrip\">\n"
-    h = "{h}    <div class=\"browser-tab active\">Simple Browser</div>\n"
+    h = "{h}<div class=\"browser-container\" data-trusted-shell=\"true\" " + profile.root_theme_attrs + ">\n"
+    h = "{h}  <div class=\"browser-tabstrip\" data-tab-mode=\"keyed\">\n"
+    h = "{h}    <div class=\"browser-tab active\" data-tab-key=\"tab-1\">Simple Browser</div>\n"
     h = "{h}  </div>\n"
-    h = "{h}  <div class=\"browser-chrome\">\n"
+    h = "{h}  <div class=\"browser-chrome\" data-trusted-shell=\"true\">\n"
     h = "{h}    <span class=\"browser-nav-btn\">&larr;</span>\n"
     h = "{h}    <span class=\"browser-nav-btn\">&rarr;</span>\n"
     h = "{h}    <span class=\"browser-nav-btn\">&#8635;</span>\n"
-    h = "{h}    <span class=\"browser-security-badge\">" + badge + "</span>\n"
-    h = "{h}    <div class=\"browser-address\">" + html_escape(url) + "</div>\n"
+    h = "{h}    <span class=\"browser-security-badge\" data-trusted-shell=\"true\" data-header-slot=\"title_status\">" + badge + "</span>\n"
+    h = "{h}    <div class=\"browser-address\" data-trusted-shell=\"true\" data-header-slot=\"flexible_field\" data-committed-url=\"" + escaped_url + "\">" + escaped_url + "</div>\n"
     h = "{h}  </div>\n"
-    h = "{h}  <div class=\"browser-viewport\">\n"
+    h = "{h}  <div class=\"browser-viewport\" data-trusted-shell=\"false\">\n"
     h = "{h}    " + browser_page_body_html(url) + "\n"
     h = "{h}  </div>\n"
     h = "{h}  <div class=\"browser-render-proof\">" + html_escape(proof_text) + "</div>\n"
@@ -618,6 +621,7 @@ fn browser_metadata_with_theme(url: text, profile: BrowserGuiThemeProfileV1) -> 
     meta["theme_id"] = profile.theme_id
     meta["color_scheme"] = profile.color_scheme
     meta["material_sha256"] = profile.material_sha256
+    meta["trusted_address_owner"] = "shell"
     val failure = browser_page_load_failure(url)
     meta["status"] = if failure == "": "loaded" else: "failed"
     meta["error"] = failure
