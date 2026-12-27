@@ -10,10 +10,11 @@
 
 use common.ui.key_code.{
     winit_keycode_to_canon,
-    CANON_UNKNOWN, CANON_BACKSPACE, CANON_ENTER, CANON_SHIFT, CANON_CTRL,
+    CANON_UNKNOWN, CANON_BACKSPACE, CANON_TAB, CANON_ENTER, CANON_SHIFT, CANON_CTRL,
     CANON_ALT, CANON_META, CANON_ESCAPE, CANON_PAGEUP, CANON_PAGEDOWN,
     CANON_END, CANON_HOME, CANON_LEFT, CANON_UP, CANON_RIGHT, CANON_DOWN,
-    CANON_DELETE, CANON_A, CANON_D, CANON_F, CANON_L, CANON_Q, CANON_R, CANON_T, CANON_W, CANON_F5
+    CANON_DELETE, CANON_A, CANON_C, CANON_D, CANON_F, CANON_L, CANON_Q, CANON_R,
+    CANON_T, CANON_V, CANON_W, CANON_X, CANON_Y, CANON_Z, CANON_F5
 }
 use common.ui.access.{
     UiAccessSnapshot, WinTextActionRequest, WinTextActionResult,
@@ -27,7 +28,7 @@ use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts, studio_resolve_multiscript_fonts,
     studio_multiscript_text_width_px, studio_draw_multiscript_text,
-    studio_draw_multiscript_text_centered
+    studio_draw_multiscript_text_centered, studio_caret_x_for_cp
 }
 use nogc_sync_mut.ui.studio_chrome_primitives.{
     studio_draw_chrome_surface, studio_draw_window_capsules, studio_draw_tab_pill,
@@ -118,7 +119,10 @@ use app.browser.gui_window.{
     browser_window_drag, browser_window_drag_resize,
     browser_window_set_minimized, browser_window_set_maximized,
     browser_window_is_maximized, browser_window_scale_pointer,
-    browser_window_hit_test_resize_edge
+    browser_window_hit_test_resize_edge,
+    browser_window_clipboard_get_text, browser_window_clipboard_set_text,
+    browser_window_set_ime_allowed, browser_window_set_ime_purpose_normal,
+    browser_window_set_ime_cursor_area
 }
 use nogc_sync_mut.ui.gui_renderer.{GuiRenderer}
 
@@ -631,31 +635,22 @@ fn _paint_address_field_onto_engine2d(
         "", palette.addr_bg.value, border_c, accent_c, fg_c
     )
     if addr.width.value > 0 and addr.height.value > 0:
-        val total_cp = _shell_byte_offset_to_cp(summary.address_draft, summary.address_draft.byte_len())
-        val (cur_cp, anc_cp) = if is_focused and controller.address_select_all == BrowserFlag.On and summary.address_draft != "":
-            (total_cp, 0)
-        elif is_focused:
-            val c = _shell_byte_offset_to_cp(summary.address_draft, controller.address_cursor.value.to_i64())
-            (c, c)
+        var addr_state = controller.address_field
+        if is_focused or addr_state.ime_preedit != "" or addr_state.is_dragging:
+            if addr_state.text != summary.address_draft:
+                addr_state.set_text(summary.address_draft)
+            addr_state.focused = is_focused
         else:
-            (0, 0)
-        val display_addr = if is_focused or summary.address_draft == "":
-            summary.address_draft
-        else:
-            val inner_max_w = addr.width.value.to_i64() - 24
-            if inner_max_w > 16:
-                studio_elide_multiscript_text(summary.address_draft, fonts, 13, inner_max_w)
+            val display_addr = if summary.address_draft == "":
+                ""
             else:
-                summary.address_draft
-        val addr_state = StudioTextFieldState(
-            text: display_addr,
-            cursor_cp: cur_cp,
-            sel_anchor_cp: anc_cp,
-            scroll_x_px: 0,
-            focused: is_focused,
-            placeholder: "Search or enter address",
-            is_password: false
-        )
+                val inner_max_w = addr.width.value.to_i64() - 24
+                if inner_max_w > 16:
+                    studio_elide_multiscript_text(summary.address_draft, fonts, 13, inner_max_w)
+                else:
+                    summary.address_draft
+            addr_state = StudioTextFieldState.create(display_addr, "Search or enter address", false)
+            addr_state.focused = false
         studio_draw_text_field_fast(
             eng, fonts,
             addr.x.value.to_i64(), addr.y.value.to_i64(),
@@ -701,16 +696,10 @@ fn _paint_find_bar_onto_engine2d(
         chrome_bg, palette.addr_bg.value, palette.btn_hover.value, border_c, accent_c, fg_c, dim_c
     )
     if find_in.width.value > 0 and find_in.height.value > 0:
-        val f_cp = _shell_byte_offset_to_cp(fbs.query, fbs.query.byte_len())
-        val find_state = StudioTextFieldState(
-            text: fbs.query,
-            cursor_cp: f_cp,
-            sel_anchor_cp: f_cp,
-            scroll_x_px: 0,
-            focused: find_focused,
-            placeholder: "Find in page",
-            is_password: false
-        )
+        var find_state = tabs_find.find_field
+        if find_state.text != fbs.query:
+            find_state.set_text(fbs.query)
+        find_state.focused = find_focused
         studio_draw_text_field_fast(
             eng, fonts,
             find_in.x.value.to_i64(), find_in.y.value.to_i64(),
@@ -1937,6 +1926,11 @@ fn _shell_strip_fragment(url: text) -> text:
         return url.slice(0, hash_idx)
     url
 
+fn _shell_clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if hi < lo:
+        return lo
+    if v < lo: lo elif v > hi: hi else: v
+
 pub class BrowserShellSession:
     controller: BrowserNavigationController
     compositor: BrowserShellCompositor
@@ -1965,6 +1959,10 @@ pub class BrowserShellSession:
     loaded_ui_rev: i64
     loaded_style_rev: i64
     loaded_dom_rev: i64
+    local_clipboard: text
+    pending_clipboard_write: text
+    has_pending_clipboard_write: BrowserFlag
+    suppress_next_text: text
 
 impl BrowserShellSession:
     static fn create_headless(config: BrowserShellConfig, extent: BrowserViewportExtent) -> Result<BrowserShellSession, text>:
@@ -2013,7 +2011,11 @@ impl BrowserShellSession:
             loaded_doc_gen: -1,
             loaded_ui_rev: -1,
             loaded_style_rev: -1,
-            loaded_dom_rev: -1
+            loaded_dom_rev: -1,
+            local_clipboard: "",
+            pending_clipboard_write: "",
+            has_pending_clipboard_write: BrowserFlag.Off,
+            suppress_next_text: ""
         )
         session._refresh_page_html()
         Ok(session)
@@ -2064,10 +2066,67 @@ impl BrowserShellSession:
             loaded_doc_gen: -1,
             loaded_ui_rev: -1,
             loaded_style_rev: -1,
-            loaded_dom_rev: -1
+            loaded_dom_rev: -1,
+            local_clipboard: "",
+            pending_clipboard_write: "",
+            has_pending_clipboard_write: BrowserFlag.Off,
+            suppress_next_text: ""
         )
         session._refresh_page_html()
         Ok(session)
+
+    pub me set_clipboard_text(content: text):
+        self.local_clipboard = content
+
+    pub fn clipboard_text() -> text:
+        self.local_clipboard
+
+    pub me take_pending_clipboard_write() -> text?:
+        if self.has_pending_clipboard_write == BrowserFlag.Off:
+            return None
+        val out = self.pending_clipboard_write
+        self.pending_clipboard_write = ""
+        self.has_pending_clipboard_write = BrowserFlag.Off
+        Some(out)
+
+    # reason: returns OS IME anchor pixel rect matching GuiRenderer.set_ime_cursor_area
+    # @allow(primitive_api)
+    pub fn ime_sync_target() -> (bool, i64, i64, i64, i64):
+        val layout = if self.compositor.initialized == BrowserFlag.On and self.compositor.last_layout.toolbar_rect.width.value > 0:
+            self.compositor.last_layout
+        else:
+            self.current_chrome_layout()
+        if self.controller.address_focused == BrowserFocusTarget.AddressInput:
+            val r = layout.address_rect
+            val ax = r.x.value.to_i64()
+            val ay = r.y.value.to_i64()
+            val aw = r.width.value.to_i64()
+            val ah = r.height.value.to_i64()
+            val raw_cx = ax + 10 + studio_caret_x_for_cp(
+                self.controller.address_field.text,
+                self.controller.address_field.cursor_cp,
+                self.compositor.fonts,
+                13
+            ) - self.controller.address_field.scroll_x_px
+            val cx = _shell_clamp_i64(raw_cx, ax + 10, ax + aw - 10)
+            val ch = if ah > 8: ah - 8 else: ah
+            return (true, cx, ay + 4, 2, ch)
+        if self.controller.address_focused == BrowserFocusTarget.FindInput:
+            val r = layout.find_input_rect
+            val fx = r.x.value.to_i64()
+            val fy = r.y.value.to_i64()
+            val fw = r.width.value.to_i64()
+            val fh = r.height.value.to_i64()
+            val raw_cx = fx + 10 + studio_caret_x_for_cp(
+                self.tabs_find.find_field.text,
+                self.tabs_find.find_field.cursor_cp,
+                self.compositor.fonts,
+                12
+            ) - self.tabs_find.find_field.scroll_x_px
+            val cx = _shell_clamp_i64(raw_cx, fx + 10, fx + fw - 10)
+            val ch = if fh > 8: fh - 8 else: fh
+            return (true, cx, fy + 4, 2, ch)
+        (false, 0, 0, 0, 0)
 
     me refresh_page_view():
         self._refresh_page_html()
@@ -2348,10 +2407,15 @@ impl BrowserShellSession:
         self._refresh_page_html()
         self.compositor.mark_page_dirty()
 
-    me _handle_pointer_down(point: BrowserPoint) -> BrowserFlag:
+    me _handle_pointer_down(point: BrowserPoint, ev_modifiers: BrowserModifiers) -> BrowserFlag:
         self.compositor.input_seq = _bump_rev(self.compositor.input_seq)
         val layout = self.current_chrome_layout()
         val hit = browser_chrome_hit_test(layout, point)
+        val shift_down = (
+            self.active_modifiers.shift == BrowserModifierFlag.Active or
+            ev_modifiers.shift == BrowserModifierFlag.Active
+        )
+        val now_ms = time_now_unix_micros() / 1000
         match hit.kind:
             case BrowserChromeTargetKind.WindowCloseButton:
                 self.should_close = BrowserFlag.On
@@ -2368,21 +2432,27 @@ impl BrowserShellSession:
                 BrowserFlag.On
             case BrowserChromeTargetKind.NewTabButton:
                 self.controller.blur_address_bar()
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val _ = self.tabs_find.open_new_tab("simple://home", "New Tab")
                 self._switch_or_reload_active_tab()
                 BrowserFlag.On
             case BrowserChromeTargetKind.TabCloseButton:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val _ = self.tabs_find.close_tab_at(hit.tab_index)
                 self._switch_or_reload_active_tab()
                 BrowserFlag.On
             case BrowserChromeTargetKind.TabItem:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 if self.tabs_find.select_tab(hit.tab_index) == BrowserFlag.On:
                     self._switch_or_reload_active_tab()
                 else:
                     self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.BackButton:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val out = self.controller.go_back()
                 if out.rendered == BrowserFlag.On:
                     self.scroll_y = self.controller.current_scroll_offset()
@@ -2393,6 +2463,8 @@ impl BrowserShellSession:
                     self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.ForwardButton:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val out = self.controller.go_forward()
                 if out.rendered == BrowserFlag.On:
                     self.scroll_y = self.controller.current_scroll_offset()
@@ -2403,6 +2475,8 @@ impl BrowserShellSession:
                     self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.RefreshOrStopButton:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val out = self.controller.reload_or_stop()
                 if out.rendered == BrowserFlag.On:
                     self._refresh_page_html()
@@ -2412,7 +2486,7 @@ impl BrowserShellSession:
                 BrowserFlag.On
             case BrowserChromeTargetKind.HomeButton:
                 self.controller.blur_address_bar()
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val out = self.controller.navigate_to("simple://home")
                 if out.rendered == BrowserFlag.On:
                     self.scroll_y = BrowserScrollOffset(value: 0)
@@ -2424,40 +2498,25 @@ impl BrowserShellSession:
                 BrowserFlag.On
             case BrowserChromeTargetKind.SecurityBadge:
                 self.controller.blur_address_bar()
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 self.controller.status_message = "Security: {self.controller.security_details_line()} ({self.controller.session.current_url})"
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.AddressInput:
                 val had_find_focus = self.tabs_find.find_bar.focused
-                self.tabs_find.blur_find_bar()
-                if self.controller.address_focused != BrowserFocusTarget.AddressInput:
-                    self.controller.focus_address_bar(BrowserFlag.On)
-                else:
-                    self.controller.focus_address_bar(BrowserFlag.Off)
-                    val draft = self.controller.current_display_address()
-                    val rel_x = (point.x.value - layout.address_rect.x.value - 12).to_i64()
-                    if rel_x <= 0:
-                        self.controller.address_cursor = BrowserCoord(value: 0)
-                    else:
-                        val n_bytes = draft.byte_len()
-                        var best_pos: i64 = n_bytes
-                        var best_dist: i64 = 1000000
-                        var bi: i64 = 0
-                        while bi <= n_bytes:
-                            val px_w = studio_multiscript_text_width_px(draft.slice(0, bi), self.compositor.fonts, 13)
-                            val diff = if px_w > rel_x: px_w - rel_x else: rel_x - px_w
-                            if diff < best_dist:
-                                best_dist = diff
-                                best_pos = bi
-                            bi = bi + 1
-                        self.controller.address_cursor = BrowserCoord(value: best_pos.to_i32())
+                self.tabs_find.blur_find_bar(self.page_html)
+                val rel_x = (point.x.value - layout.address_rect.x.value - 10).to_i64()
+                val vp_w = (layout.address_rect.width.value - 20).to_i64()
+                self.controller.pointer_down_address(
+                    rel_x, shift_down, now_ms, self.compositor.fonts, 13, vp_w
+                )
                 if had_find_focus == BrowserFlag.On:
                     self.compositor.mark_chrome_dirty()
                 else:
                     self.compositor.mark_address_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.GoButton:
+                self.tabs_find.blur_find_bar(self.page_html)
                 val out = self.controller.submit_address()
                 if out.rendered == BrowserFlag.On:
                     self.scroll_y = BrowserScrollOffset(value: 0)
@@ -2486,16 +2545,26 @@ impl BrowserShellSession:
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.FindInputBox:
+                val had_addr_focus = self.controller.address_focused == BrowserFocusTarget.AddressInput
                 self.controller.blur_address_bar()
-                self.tabs_find.focus_find_bar()
                 self.controller.address_focused = BrowserFocusTarget.FindInput
-                self.compositor.mark_chrome_dirty()
+                val rel_x = (point.x.value - layout.find_input_rect.x.value - 10).to_i64()
+                val vp_w = (layout.find_input_rect.width.value - 20).to_i64()
+                self.tabs_find.pointer_down_find(
+                    rel_x, shift_down, now_ms, self.compositor.fonts, 12, vp_w, self.page_html
+                )
+                if had_addr_focus:
+                    self.compositor.mark_chrome_dirty()
+                else:
+                    self.compositor.mark_find_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.FindPrevButton:
+                val _fl = self.tabs_find.flush_find_ime_preedit(self.page_html)
                 val _ = self.tabs_find.step_match(BrowserFlag.Off)
                 self.compositor.mark_find_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.FindNextButton:
+                val _fl = self.tabs_find.flush_find_ime_preedit(self.page_html)
                 val _ = self.tabs_find.step_match(BrowserFlag.On)
                 self.compositor.mark_find_dirty()
                 BrowserFlag.On
@@ -2505,10 +2574,16 @@ impl BrowserShellSession:
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.BookmarkToggleButton:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val _ = self.controller.toggle_current_bookmark()
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.BookmarkBarItem:
+                val had_addr_focus = self.controller.address_focused == BrowserFocusTarget.AddressInput
+                val had_find_focus = self.tabs_find.find_bar.focused == BrowserFlag.On
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 if hit.bookmark_url != "":
                     val out = self.controller.navigate_to(hit.bookmark_url)
                     if out.rendered == BrowserFlag.On:
@@ -2519,12 +2594,15 @@ impl BrowserShellSession:
                     else:
                         self.compositor.mark_chrome_dirty()
                     return BrowserFlag.On
+                if had_addr_focus or had_find_focus:
+                    self.compositor.mark_chrome_dirty()
+                    return BrowserFlag.On
                 BrowserFlag.Off
             case BrowserChromeTargetKind.ContentViewport:
                 val had_addr_focus = self.controller.address_focused == BrowserFocusTarget.AddressInput
                 val had_find_focus = self.tabs_find.find_bar.focused == BrowserFlag.On
                 self.controller.blur_address_bar()
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val cr = layout.content_rect
                 if cr.width.value > 0 and cr.height.value > 0:
                     val rel_x = point.x.value - cr.x.value
@@ -2563,12 +2641,16 @@ impl BrowserShellSession:
                 BrowserFlag.Off
             case BrowserChromeTargetKind.CaretSidebar:
                 self.controller.blur_address_bar()
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 self.controller.status_message = "Caret sidebar"
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.None:
                 if layout.tab_bar_rect.contains(point) == BrowserFlag.On:
+                    val had_addr_focus = self.controller.address_focused == BrowserFocusTarget.AddressInput
+                    val had_find_focus = self.tabs_find.find_bar.focused == BrowserFlag.On
+                    self.controller.blur_address_bar()
+                    self.tabs_find.blur_find_bar(self.page_html)
                     val now_us = time_now_unix_micros()
                     var dx = point.x.value - self.last_tabbar_click_x
                     if dx < 0:
@@ -2580,11 +2662,16 @@ impl BrowserShellSession:
                     if self.last_tabbar_click_us > 0 and dt >= 0 and dt <= 450000 and dx <= 6 and dy <= 6:
                         self.last_tabbar_click_us = 0
                         self.pending_window_action = "toggle_maximize"
+                        if had_addr_focus or had_find_focus:
+                            self.compositor.mark_chrome_dirty()
                         return BrowserFlag.On
                     self.last_tabbar_click_us = now_us
                     self.last_tabbar_click_x = point.x.value
                     self.last_tabbar_click_y = point.y.value
                     self.pending_window_action = "drag_window"
+                    if had_addr_focus or had_find_focus:
+                        self.compositor.mark_chrome_dirty()
+                        return BrowserFlag.On
                 BrowserFlag.Off
 
     me _sync_active_text_overlay():
@@ -2878,20 +2965,21 @@ impl BrowserShellSession:
         if canon == CANON_SHIFT or canon == CANON_CTRL or canon == CANON_ALT or canon == CANON_META:
             self.active_modifiers = _update_modifier(self.active_modifiers, canon, BrowserModifierFlag.Active)
             return BrowserFlag.Off
+        self.suppress_next_text = ""
         self.compositor.input_seq = _bump_rev(self.compositor.input_seq)
+        val shift_down = (
+            self.active_modifiers.shift == BrowserModifierFlag.Active or
+            ev_modifiers.shift == BrowserModifierFlag.Active
+        )
         val has_accel = (
             self.active_modifiers.has_primary_accel() == BrowserFlag.On or
             ev_modifiers.has_primary_accel() == BrowserFlag.On
         )
         if has_accel:
-            if canon == CANON_A and self.controller.address_focused == BrowserFocusTarget.AddressInput:
-                self.controller.address_select_all = BrowserFlag.On
-                self.controller.end_address_cursor()
-                self.compositor.mark_address_dirty()
-                return BrowserFlag.On
             if canon == CANON_L:
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 self.controller.focus_address_bar(BrowserFlag.On)
+                self.suppress_next_text = "l"
                 self.compositor.mark_chrome_dirty()
                 return BrowserFlag.On
             if canon == CANON_F:
@@ -2899,19 +2987,25 @@ impl BrowserShellSession:
                 self.tabs_find.open_find_bar()
                 self.tabs_find.recompute_matches(self.page_html)
                 self.controller.address_focused = BrowserFocusTarget.FindInput
+                self.suppress_next_text = "f"
                 self.compositor.mark_chrome_dirty()
                 return BrowserFlag.On
             if canon == CANON_T:
                 self.controller.blur_address_bar()
-                self.tabs_find.blur_find_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val _ = self.tabs_find.open_new_tab("simple://home", "New Tab")
+                self.suppress_next_text = "t"
                 self._switch_or_reload_active_tab()
                 return BrowserFlag.On
             if canon == CANON_W:
+                self.controller.blur_address_bar()
+                self.tabs_find.blur_find_bar(self.page_html)
                 val _ = self.tabs_find.close_tab_at(self.tabs_find.active_index)
+                self.suppress_next_text = "w"
                 self._switch_or_reload_active_tab()
                 return BrowserFlag.On
             if canon == CANON_R:
+                self.suppress_next_text = "r"
                 val out = self.controller.reload()
                 if out.rendered == BrowserFlag.On:
                     self._refresh_page_html()
@@ -2920,12 +3014,315 @@ impl BrowserShellSession:
                     self.compositor.mark_chrome_dirty()
                 return BrowserFlag.On
             if canon == CANON_D:
+                self.suppress_next_text = "d"
                 val _ = self.controller.toggle_current_bookmark()
                 self.compositor.mark_chrome_dirty()
                 return BrowserFlag.On
             if canon == CANON_Q:
+                self.suppress_next_text = "q"
                 self.should_close = BrowserFlag.On
                 return BrowserFlag.Off
+
+        if self.controller.address_focused == BrowserFocusTarget.FindInput:
+            val f_layout = self.current_chrome_layout()
+            val f_vp_w = (f_layout.find_input_rect.width.value - 20).to_i64()
+            if has_accel:
+                if canon == CANON_A:
+                    self.tabs_find.select_all_find()
+                    self.suppress_next_text = "a"
+                    self.compositor.mark_find_dirty()
+                    return BrowserFlag.On
+                if canon == CANON_C:
+                    val copied = self.tabs_find.copy_find_selection()
+                    self.suppress_next_text = "c"
+                    if copied != "":
+                        self.local_clipboard = copied
+                        self.pending_clipboard_write = copied
+                        self.has_pending_clipboard_write = BrowserFlag.On
+                    return BrowserFlag.On
+                if canon == CANON_X:
+                    val cut = self.tabs_find.cut_find_selection(self.page_html)
+                    self.suppress_next_text = "x"
+                    if cut != "":
+                        self.local_clipboard = cut
+                        self.pending_clipboard_write = cut
+                        self.has_pending_clipboard_write = BrowserFlag.On
+                        var ff = self.tabs_find.find_field
+                        ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                        self.tabs_find.find_field = ff
+                        self.compositor.mark_find_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_V:
+                    self.suppress_next_text = "v"
+                    if self.local_clipboard != "":
+                        if self.tabs_find.paste_find_text(self.local_clipboard, self.page_html) == BrowserFlag.On:
+                            var ff = self.tabs_find.find_field
+                            ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                            self.tabs_find.find_field = ff
+                            self.compositor.mark_find_dirty()
+                            return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_Z:
+                    self.suppress_next_text = "z"
+                    val changed = if shift_down:
+                        self.tabs_find.redo_find(self.page_html)
+                    else:
+                        self.tabs_find.undo_find(self.page_html)
+                    if changed == BrowserFlag.On:
+                        var ff = self.tabs_find.find_field
+                        ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                        self.tabs_find.find_field = ff
+                        self.compositor.mark_find_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_Y:
+                    self.suppress_next_text = "y"
+                    if self.tabs_find.redo_find(self.page_html) == BrowserFlag.On:
+                        var ff = self.tabs_find.find_field
+                        ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                        self.tabs_find.find_field = ff
+                        self.compositor.mark_find_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_BACKSPACE:
+                    if self.tabs_find.delete_word_back_find_text(self.page_html) == BrowserFlag.On:
+                        var ff = self.tabs_find.find_field
+                        ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                        self.tabs_find.find_field = ff
+                        self.compositor.mark_find_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_LEFT:
+                    self.tabs_find.move_find_word_left(shift_down, self.page_html)
+                    var ff = self.tabs_find.find_field
+                    ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                    self.tabs_find.find_field = ff
+                    self.compositor.mark_find_dirty()
+                    return BrowserFlag.On
+                if canon == CANON_RIGHT:
+                    self.tabs_find.move_find_word_right(shift_down, self.page_html)
+                    var ff = self.tabs_find.find_field
+                    ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                    self.tabs_find.find_field = ff
+                    self.compositor.mark_find_dirty()
+                    return BrowserFlag.On
+            if canon == CANON_TAB:
+                val _fl = self.tabs_find.flush_find_ime_preedit(self.page_html)
+                self.tabs_find.blur_find_bar(self.page_html)
+                self.controller.focus_address_bar(BrowserFlag.On)
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_ENTER:
+                val _fl = self.tabs_find.flush_find_ime_preedit(self.page_html)
+                val forward = if shift_down: BrowserFlag.Off else: BrowserFlag.On
+                val _ = self.tabs_find.step_match(forward)
+                self.compositor.mark_find_dirty()
+                return BrowserFlag.On
+            if canon == CANON_ESCAPE:
+                self.tabs_find.close_find_bar()
+                self.controller.address_focused = BrowserFocusTarget.Page
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_BACKSPACE:
+                if self.tabs_find.backspace_find_text(self.page_html) == BrowserFlag.On:
+                    var ff = self.tabs_find.find_field
+                    ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                    self.tabs_find.find_field = ff
+                    self.compositor.mark_find_dirty()
+                    return BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_DELETE:
+                if self.tabs_find.delete_find_text(self.page_html) == BrowserFlag.On:
+                    var ff = self.tabs_find.find_field
+                    ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                    self.tabs_find.find_field = ff
+                    self.compositor.mark_find_dirty()
+                    return BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_LEFT:
+                self.tabs_find.move_find_visual_left(shift_down, self.compositor.fonts, 12, self.page_html)
+                var ff = self.tabs_find.find_field
+                ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                self.tabs_find.find_field = ff
+                self.compositor.mark_find_dirty()
+                return BrowserFlag.On
+            if canon == CANON_RIGHT:
+                self.tabs_find.move_find_visual_right(shift_down, self.compositor.fonts, 12, self.page_html)
+                var ff = self.tabs_find.find_field
+                ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                self.tabs_find.find_field = ff
+                self.compositor.mark_find_dirty()
+                return BrowserFlag.On
+            if canon == CANON_HOME:
+                self.tabs_find.move_find_home(shift_down, self.page_html)
+                var ff = self.tabs_find.find_field
+                ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                self.tabs_find.find_field = ff
+                self.compositor.mark_find_dirty()
+                return BrowserFlag.On
+            if canon == CANON_END:
+                self.tabs_find.move_find_end(shift_down, self.page_html)
+                var ff = self.tabs_find.find_field
+                ff.ensure_cursor_visible(f_vp_w, self.compositor.fonts, 12)
+                self.tabs_find.find_field = ff
+                self.compositor.mark_find_dirty()
+                return BrowserFlag.On
+            return BrowserFlag.Off
+
+        if self.controller.address_focused == BrowserFocusTarget.AddressInput:
+            val a_layout = self.current_chrome_layout()
+            val a_vp_w = (a_layout.address_rect.width.value - 20).to_i64()
+            if has_accel:
+                if canon == CANON_A:
+                    self.controller.select_all_address()
+                    self.suppress_next_text = "a"
+                    self.compositor.mark_address_dirty()
+                    return BrowserFlag.On
+                if canon == CANON_C:
+                    val copied = self.controller.copy_address_selection()
+                    self.suppress_next_text = "c"
+                    if copied != "":
+                        self.local_clipboard = copied
+                        self.pending_clipboard_write = copied
+                        self.has_pending_clipboard_write = BrowserFlag.On
+                    return BrowserFlag.On
+                if canon == CANON_X:
+                    val cut = self.controller.cut_address_selection()
+                    self.suppress_next_text = "x"
+                    if cut != "":
+                        self.local_clipboard = cut
+                        self.pending_clipboard_write = cut
+                        self.has_pending_clipboard_write = BrowserFlag.On
+                        var af = self.controller.address_field
+                        af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                        self.controller.address_field = af
+                        self.compositor.mark_address_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_V:
+                    self.suppress_next_text = "v"
+                    if self.local_clipboard != "":
+                        if self.controller.paste_address_text(self.local_clipboard) == BrowserFlag.On:
+                            var af = self.controller.address_field
+                            af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                            self.controller.address_field = af
+                            self.compositor.mark_address_dirty()
+                            return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_Z:
+                    self.suppress_next_text = "z"
+                    val changed = if shift_down:
+                        self.controller.redo_address()
+                    else:
+                        self.controller.undo_address()
+                    if changed == BrowserFlag.On:
+                        var af = self.controller.address_field
+                        af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                        self.controller.address_field = af
+                        self.compositor.mark_address_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_Y:
+                    self.suppress_next_text = "y"
+                    if self.controller.redo_address() == BrowserFlag.On:
+                        var af = self.controller.address_field
+                        af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                        self.controller.address_field = af
+                        self.compositor.mark_address_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_BACKSPACE:
+                    if self.controller.delete_word_back_address() == BrowserFlag.On:
+                        var af = self.controller.address_field
+                        af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                        self.controller.address_field = af
+                        self.compositor.mark_address_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if canon == CANON_LEFT:
+                    self.controller.move_address_word_left(shift_down)
+                    var af = self.controller.address_field
+                    af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                    self.controller.address_field = af
+                    self.compositor.mark_address_dirty()
+                    return BrowserFlag.On
+                if canon == CANON_RIGHT:
+                    self.controller.move_address_word_right(shift_down)
+                    var af = self.controller.address_field
+                    af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                    self.controller.address_field = af
+                    self.compositor.mark_address_dirty()
+                    return BrowserFlag.On
+            if canon == CANON_TAB:
+                val _fl = self.controller.flush_address_ime_preedit()
+                self.controller.blur_address_bar()
+                if self.tabs_find.find_bar.visible == BrowserFlag.On:
+                    self.tabs_find.focus_find_bar()
+                    self.controller.address_focused = BrowserFocusTarget.FindInput
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_ENTER:
+                val out = self.controller.submit_address()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self.compositor.nav_seq = _bump_rev(self.compositor.nav_seq)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_ESCAPE:
+                self.controller.revert_address_bar()
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_BACKSPACE:
+                if self.controller.backspace_address() == BrowserFlag.On:
+                    var af = self.controller.address_field
+                    af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                    self.controller.address_field = af
+                    self.compositor.mark_address_dirty()
+                    return BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_DELETE:
+                if self.controller.delete_address() == BrowserFlag.On:
+                    var af = self.controller.address_field
+                    af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                    self.controller.address_field = af
+                    self.compositor.mark_address_dirty()
+                    return BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_LEFT:
+                self.controller.move_address_visual_left(shift_down, self.compositor.fonts, 13)
+                var af = self.controller.address_field
+                af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                self.controller.address_field = af
+                self.compositor.mark_address_dirty()
+                return BrowserFlag.On
+            if canon == CANON_RIGHT:
+                self.controller.move_address_visual_right(shift_down, self.compositor.fonts, 13)
+                var af = self.controller.address_field
+                af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                self.controller.address_field = af
+                self.compositor.mark_address_dirty()
+                return BrowserFlag.On
+            if canon == CANON_HOME:
+                self.controller.move_address_home(shift_down)
+                var af = self.controller.address_field
+                af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                self.controller.address_field = af
+                self.compositor.mark_address_dirty()
+                return BrowserFlag.On
+            if canon == CANON_END:
+                self.controller.move_address_end(shift_down)
+                var af = self.controller.address_field
+                af.ensure_cursor_visible(a_vp_w, self.compositor.fonts, 13)
+                self.controller.address_field = af
+                self.compositor.mark_address_dirty()
+                return BrowserFlag.On
+            return BrowserFlag.Off
+
+        if has_accel:
             if canon == CANON_LEFT:
                 val out = self.controller.go_back()
                 if out.rendered == BrowserFlag.On:
@@ -2946,70 +3343,6 @@ impl BrowserShellSession:
                 else:
                     self.compositor.mark_chrome_dirty()
                 return BrowserFlag.On
-
-        if self.controller.address_focused == BrowserFocusTarget.FindInput:
-            if canon == CANON_ENTER:
-                val forward = if self.active_modifiers.shift == BrowserModifierFlag.Active or ev_modifiers.shift == BrowserModifierFlag.Active:
-                    BrowserFlag.Off
-                else:
-                    BrowserFlag.On
-                val _ = self.tabs_find.step_match(forward)
-                self.compositor.mark_find_dirty()
-                return BrowserFlag.On
-            if canon == CANON_ESCAPE:
-                self.tabs_find.close_find_bar()
-                self.controller.address_focused = BrowserFocusTarget.Page
-                self.compositor.mark_chrome_dirty()
-                return BrowserFlag.On
-            if canon == CANON_BACKSPACE:
-                if self.tabs_find.backspace_find_text(self.page_html) == BrowserFlag.On:
-                    self.compositor.mark_find_dirty()
-                    return BrowserFlag.On
-                return BrowserFlag.Off
-            return BrowserFlag.Off
-
-        if self.controller.address_focused == BrowserFocusTarget.AddressInput:
-            if canon == CANON_ENTER:
-                val out = self.controller.submit_address()
-                if out.rendered == BrowserFlag.On:
-                    self.scroll_y = BrowserScrollOffset(value: 0)
-                    self.compositor.nav_seq = _bump_rev(self.compositor.nav_seq)
-                    self._refresh_page_html()
-                    self.compositor.mark_page_dirty()
-                else:
-                    self.compositor.mark_chrome_dirty()
-                return BrowserFlag.On
-            if canon == CANON_ESCAPE:
-                self.controller.revert_address_bar()
-                self.compositor.mark_chrome_dirty()
-                return BrowserFlag.On
-            if canon == CANON_BACKSPACE:
-                if self.controller.backspace_address() == BrowserFlag.On:
-                    self.compositor.mark_address_dirty()
-                    return BrowserFlag.On
-                return BrowserFlag.Off
-            if canon == CANON_DELETE:
-                if self.controller.delete_address() == BrowserFlag.On:
-                    self.compositor.mark_address_dirty()
-                    return BrowserFlag.On
-                return BrowserFlag.Off
-            if canon == CANON_LEFT:
-                self.controller.move_address_cursor(BrowserCoord(value: -1))
-                self.compositor.mark_address_dirty()
-                return BrowserFlag.On
-            if canon == CANON_RIGHT:
-                self.controller.move_address_cursor(BrowserCoord(value: 1))
-                self.compositor.mark_address_dirty()
-                return BrowserFlag.On
-            if canon == CANON_HOME:
-                self.controller.home_address_cursor()
-                self.compositor.mark_address_dirty()
-                return BrowserFlag.On
-            if canon == CANON_END:
-                self.controller.end_address_cursor()
-                self.compositor.mark_address_dirty()
-                return BrowserFlag.On
-            return BrowserFlag.Off
 
         # A focused page text field owns the keyboard: Backspace/arrows edit
         # it and Enter submits its form, instead of the page-level shortcuts
@@ -3121,6 +3454,20 @@ impl BrowserShellSession:
                     self.compositor.last_layout
                 else:
                     self.current_chrome_layout()
+                if self.controller.address_field.is_dragging:
+                    val rel_x = (ev.x.value - active_layout.address_rect.x.value - 10).to_i64()
+                    val vp_w = (active_layout.address_rect.width.value - 20).to_i64()
+                    if self.controller.pointer_drag_address(rel_x, vp_w, self.compositor.fonts, 13) == BrowserFlag.On:
+                        self.compositor.mark_address_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
+                if self.tabs_find.find_field.is_dragging:
+                    val rel_x = (ev.x.value - active_layout.find_input_rect.x.value - 10).to_i64()
+                    val vp_w = (active_layout.find_input_rect.width.value - 20).to_i64()
+                    if self.tabs_find.pointer_drag_find(rel_x, vp_w, self.compositor.fonts, 12) == BrowserFlag.On:
+                        self.compositor.mark_find_dirty()
+                        return BrowserFlag.On
+                    return BrowserFlag.Off
                 val hit = browser_chrome_hit_test(active_layout, self.cursor)
                 if hit.kind != self.hovered_target or hit.tab_index.value != self.hovered_tab_index.value:
                     val prev_kind = self.hovered_target
@@ -3132,13 +3479,52 @@ impl BrowserShellSession:
                         return BrowserFlag.On
                 BrowserFlag.Off
             case BrowserWindowEventKind.MouseDown:
+                self.suppress_next_text = ""
                 self.cursor = BrowserPoint(x: ev.x, y: ev.y)
                 if ev.button.value == 0:
-                    return self._handle_pointer_down(self.cursor)
+                    return self._handle_pointer_down(self.cursor, ev.modifiers)
+                BrowserFlag.Off
+            case BrowserWindowEventKind.MouseUp:
+                self.cursor = BrowserPoint(x: ev.x, y: ev.y)
+                if ev.button.value == 0:
+                    if self.controller.address_field.is_dragging:
+                        self.controller.pointer_up_address()
+                        self.compositor.mark_address_dirty()
+                        return BrowserFlag.On
+                    if self.tabs_find.find_field.is_dragging:
+                        self.tabs_find.pointer_up_find()
+                        self.compositor.mark_find_dirty()
+                        return BrowserFlag.On
                 BrowserFlag.Off
             case BrowserWindowEventKind.MouseWheel:
                 self._clamp_scroll_delta(ev.wheel_y.value)
+            case BrowserWindowEventKind.ImePreedit:
+                self.suppress_next_text = ""
+                self.compositor.input_seq = _bump_rev(self.compositor.input_seq)
+                val c_start = if ev.ime_cursor_start.value >= 0: ev.ime_cursor_start.value.to_i64() else: 0
+                val c_end = if ev.ime_cursor_end.value >= 0: ev.ime_cursor_end.value.to_i64() else: 0
+                val pre_layout = self.current_chrome_layout()
+                if self.controller.address_focused == BrowserFocusTarget.AddressInput:
+                    self.controller.set_address_ime_preedit(ev.text_ch, c_start, c_end)
+                    var af = self.controller.address_field
+                    af.ensure_cursor_visible((pre_layout.address_rect.width.value - 20).to_i64(), self.compositor.fonts, 13)
+                    self.controller.address_field = af
+                    self.compositor.mark_address_dirty()
+                    return BrowserFlag.On
+                if self.controller.address_focused == BrowserFocusTarget.FindInput:
+                    self.tabs_find.set_find_ime_preedit(ev.text_ch, c_start, c_end)
+                    var ff = self.tabs_find.find_field
+                    ff.ensure_cursor_visible((pre_layout.find_input_rect.width.value - 20).to_i64(), self.compositor.fonts, 12)
+                    self.tabs_find.find_field = ff
+                    self.compositor.mark_find_dirty()
+                    return BrowserFlag.On
+                BrowserFlag.Off
             case BrowserWindowEventKind.TextInput:
+                if self.suppress_next_text != "":
+                    val suppressed = self.suppress_next_text
+                    self.suppress_next_text = ""
+                    if ev.text_ch.lower() == suppressed:
+                        return BrowserFlag.Off
                 self.compositor.input_seq = _bump_rev(self.compositor.input_seq)
                 val accel = (
                     self.active_modifiers.has_primary_accel() == BrowserFlag.On or
@@ -3147,11 +3533,19 @@ impl BrowserShellSession:
                 if not accel and self.controller.address_focused == BrowserFocusTarget.FindInput:
                     if _is_printable_text(ev.text_ch) == BrowserFlag.On:
                         if self.tabs_find.type_find_text(ev.text_ch, self.page_html) == BrowserFlag.On:
+                            val f_layout = self.current_chrome_layout()
+                            var ff = self.tabs_find.find_field
+                            ff.ensure_cursor_visible((f_layout.find_input_rect.width.value - 20).to_i64(), self.compositor.fonts, 12)
+                            self.tabs_find.find_field = ff
                             self.compositor.mark_find_dirty()
                             return BrowserFlag.On
                 elif not accel and self.controller.address_focused == BrowserFocusTarget.AddressInput:
                     if _is_printable_text(ev.text_ch) == BrowserFlag.On:
                         if self.controller.type_address_text(ev.text_ch) == BrowserFlag.On:
+                            val a_layout = self.current_chrome_layout()
+                            var af = self.controller.address_field
+                            af.ensure_cursor_visible((a_layout.address_rect.width.value - 20).to_i64(), self.compositor.fonts, 13)
+                            self.controller.address_field = af
                             self.compositor.mark_address_dirty()
                             return BrowserFlag.On
                 elif not accel and _is_printable_text(ev.text_ch) == BrowserFlag.On:
@@ -3165,13 +3559,46 @@ impl BrowserShellSession:
                 val canon = winit_keycode_to_canon(ev.keycode.value)
                 if canon == CANON_SHIFT or canon == CANON_CTRL or canon == CANON_ALT or canon == CANON_META:
                     self.active_modifiers = _update_modifier(self.active_modifiers, canon, BrowserModifierFlag.Unset)
+                self.suppress_next_text = ""
                 BrowserFlag.Off
             case BrowserWindowEventKind.Focused:
                 self.active_modifiers = BrowserModifiers.none()
+                self.suppress_next_text = ""
                 BrowserFlag.Off
             case BrowserWindowEventKind.Unfocused:
                 self.active_modifiers = BrowserModifiers.none()
-                BrowserFlag.Off
+                self.suppress_next_text = ""
+                var dirty = BrowserFlag.Off
+                val addr_flushed = self.controller.flush_address_ime_preedit()
+                val addr_drag = self.controller.address_field.is_dragging
+                self.controller.pointer_up_address()
+                if addr_flushed == BrowserFlag.On or addr_drag:
+                    self.compositor.mark_address_dirty()
+                    dirty = BrowserFlag.On
+                val find_flushed = self.tabs_find.flush_find_ime_preedit(self.page_html)
+                val find_drag = self.tabs_find.find_field.is_dragging
+                self.tabs_find.pointer_up_find()
+                if find_flushed == BrowserFlag.On or find_drag:
+                    self.compositor.mark_find_dirty()
+                    dirty = BrowserFlag.On
+                dirty
+            case BrowserWindowEventKind.InputOverflow:
+                self.active_modifiers = BrowserModifiers.none()
+                self.suppress_next_text = ""
+                var dirty = BrowserFlag.Off
+                val addr_flushed = self.controller.flush_address_ime_preedit()
+                val addr_drag = self.controller.address_field.is_dragging
+                self.controller.pointer_up_address()
+                if addr_flushed == BrowserFlag.On or addr_drag:
+                    self.compositor.mark_address_dirty()
+                    dirty = BrowserFlag.On
+                val find_flushed = self.tabs_find.flush_find_ime_preedit(self.page_html)
+                val find_drag = self.tabs_find.find_field.is_dragging
+                self.tabs_find.pointer_up_find()
+                if find_flushed == BrowserFlag.On or find_drag:
+                    self.compositor.mark_find_dirty()
+                    dirty = BrowserFlag.On
+                dirty
             case _:
                 BrowserFlag.Off
 
@@ -3418,6 +3845,7 @@ fn _probe_apply_type(shell: BrowserShellSession, typed: text) -> (BrowserShellSe
     if typed == "cmd+right" or typed == "ctrl+right":
         val dirty = s._handle_canon_key_down(CANON_RIGHT, accel_mods)
         return (s, dirty)
+    s.suppress_next_text = ""
     var changed = BrowserFlag.Off
     val cps = text_codepoints(typed)
     var i: i64 = 0
@@ -3615,6 +4043,10 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
             var pending_resize = BrowserFlag.Off
             var pending_extent = drawable
             var last_resize_us: i64 = 0
+            var last_ime_allowed = false
+            var last_ime_x: i64 = -1
+            var last_ime_y: i64 = -1
+            val _ime_init = browser_window_set_ime_allowed(gui, false)
             while shell.should_close == BrowserFlag.Off:
                 var polled: i64 = 0
                 var has_pending_move = BrowserFlag.Off
@@ -3692,6 +4124,20 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                                 if shell.apply_window_event(pending_move) == BrowserFlag.On:
                                     needs_render = BrowserFlag.On
                                 has_pending_move = BrowserFlag.Off
+                            if ev.kind == BrowserWindowEventKind.KeyDown:
+                                val k_canon = winit_keycode_to_canon(ev.keycode.value)
+                                val k_accel = (
+                                    shell.active_modifiers.has_primary_accel() == BrowserFlag.On or
+                                    ev.modifiers.has_primary_accel() == BrowserFlag.On
+                                )
+                                val in_chrome_input = (
+                                    shell.controller.address_focused == BrowserFocusTarget.AddressInput or
+                                    shell.controller.address_focused == BrowserFocusTarget.FindInput
+                                )
+                                if k_accel and k_canon == CANON_V and in_chrome_input:
+                                    val os_clip = browser_window_clipboard_get_text(gui)
+                                    if os_clip != "":
+                                        shell.set_clipboard_text(os_clip)
                             if shell.try_coalesce_dom_text_event(ev) == 1:
                                 pending_dom_refresh = BrowserFlag.On
                             else:
@@ -3701,6 +4147,8 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                                     pending_dom_refresh = BrowserFlag.Off
                                 if shell.apply_window_event(ev) == BrowserFlag.On:
                                     needs_render = BrowserFlag.On
+                                if val Some(clip_out) = shell.take_pending_clipboard_write():
+                                    val _ = browser_window_clipboard_set_text(gui, clip_out)
                                 val win_act = shell.take_pending_window_action()
                                 if win_act == "drag_window":
                                     val _ = browser_window_drag(gui)
@@ -3719,6 +4167,25 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                 if pending_dom_refresh == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
                     if shell.flush_deferred_page_interaction() == BrowserFlag.On:
                         needs_render = BrowserFlag.On
+
+                if shell.should_close == BrowserFlag.Off:
+                    val ime_info = shell.ime_sync_target()
+                    val ime_allowed = ime_info.0
+                    val ime_x = ime_info.1
+                    val ime_y = ime_info.2
+                    val ime_w = ime_info.3
+                    val ime_h = ime_info.4
+                    if ime_allowed != last_ime_allowed:
+                        val _ = browser_window_set_ime_allowed(gui, ime_allowed)
+                        if ime_allowed:
+                            val _ = browser_window_set_ime_purpose_normal(gui)
+                        last_ime_allowed = ime_allowed
+                        last_ime_x = -1
+                        last_ime_y = -1
+                    if ime_allowed and (ime_x != last_ime_x or ime_y != last_ime_y):
+                        val _ = browser_window_set_ime_cursor_area(gui, ime_x, ime_y, ime_w, ime_h)
+                        last_ime_x = ime_x
+                        last_ime_y = ime_y
 
                 if needs_render == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
                     last_frame = shell.render_current_frame()
