@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    paths-ignore: ['doc/**', '*.md']
   schedule:
     - cron: '30 3 * * 1'
   workflow_dispatch:
@@ -31,7 +32,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
-          ref: release/1.0.0
+          ref: 2224c8a5193016deaadd177a6196498c888e0f89
           path: _simple_stdlib
           fetch-depth: 1
           sparse-checkout: |
@@ -73,7 +74,8 @@ jobs:
           [ -s "test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl" ] || { echo "ERROR: missing native smoke test/02_integration/app/browser/bounded_byte_lru_cache_smoke.spl" >&2; exit 1; }
           echo "Manifest verified: $manifest (simple-browser)"
 
-      - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
+      # Pinned pair: newer compilers can crash here. To raise it, change the tag below and the library `ref` above.
+      - name: Download and SHA-256 verify the pinned linux-x86_64 RC compiler
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,11 +93,11 @@ jobs:
           if tok:
               headers["Authorization"] = f"Bearer {tok}"
           req = urllib.request.Request(
-              "https://api.github.com/repos/ormastes/simple/releases?per_page=40",
+              "https://api.github.com/repos/ormastes/simple/releases/tags/rc-1.0.0-rc.87",
               headers=headers
           )
           with urllib.request.urlopen(req, timeout=20) as resp:
-              releases = json.load(resp)
+              releases = [json.load(resp)]
 
           best_p34 = None
           best_any = None
