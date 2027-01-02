@@ -1,0 +1,77 @@
+# Linux public download handoff. No cookies, headers or browser state.
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+pub fn queue_hex(value: text, size: i64) -> bool:
+    if value.len() != size:
+        return false
+    for c in value:
+        if not "0123456789abcdef".contains(c):
+            return false
+    return true
+
+pub fn browser_queue_submit(provider: text, url: text, name: text, digest: text) -> text:
+    if not provider.starts_with("/") or not url.starts_with("https://") or url.len() <= 8:
+        return ""
+    if url.contains("@") or url.contains("?") or url.contains("#") or url.contains("\\") or url.contains("\n") or url.contains("\r"):
+        return ""
+    if name == "" or name.starts_with(".") or name.contains("/") or name.contains("\\") or name.contains("..") or name != name.trim():
+        return ""
+    if not queue_hex(digest, 64):
+        return ""
+    val (reply, detail, code) = rt_process_run(provider, ["submit", url, name, digest])
+    val id = reply.trim()
+    if code != 0 or not queue_hex(id, 32):
+        return ""
+    return id
+
+pub fn browser_queue_status(provider: text, id: text) -> text:
+    if not provider.starts_with("/") or not queue_hex(id, 32):
+        return ""
+    val (reply, detail, code) = rt_process_run(provider, ["status", id])
+    val state = reply.trim()
+    if code != 0:
+        return ""
+    if state == "queued" or state == "transferring" or state == "verifying" or state == "published" or state == "failed":
+        return state
+    return ""
+
+fn queue_dialog(provider: text) -> i64:
+    if not provider.starts_with("/"):
+        return 2
+    val (form, diagnostic, code) = rt_process_run("/usr/bin/zenity", ["--forms", "--title=Browser downloads", "--text=Queue a public file, or enter an existing job ID only", "--separator=\n", "--add-entry=Public HTTPS URL", "--add-entry=Output filename", "--add-entry=Trusted SHA-256", "--add-entry=Existing job ID"])
+    if code != 0:
+        return code
+    val fields = form.split("\n")
+    if fields.len() < 4:
+        return 2
+    var id = fields[3].trim()
+    if id == "":
+        id = browser_queue_submit(provider, fields[0], fields[1], fields[2])
+    elif fields[0] != "" or fields[1] != "" or fields[2] != "":
+        return 2
+    val state = browser_queue_status(provider, id)
+    if state == "":
+        val failure = rt_process_run("/usr/bin/zenity", ["--error", "--text=Invalid request or unavailable queue"])
+        return 3
+    val (reply, detail, status) = rt_process_run("/usr/bin/zenity", ["--info", "--title=Download status", "--text=Job {id}\nState: {state}"])
+    print id
+    return status
+
+pub fn browser_download_command(args: [text]) -> i64:
+    # First element is the command name in both CLI entry points.
+    if args.len() == 3 and args[2] == "--gui":
+        return queue_dialog(args[1])
+    if args.len() == 6 and args[2] == "submit":
+        val id = browser_queue_submit(args[1], args[3], args[4], args[5])
+        if id == "":
+            return 3
+        print id
+        return 0
+    if args.len() == 4 and args[2] == "status":
+        val state = browser_queue_status(args[1], args[3])
+        if state == "":
+            return 3
+        print state
+        return 0
+    print "Usage: browser-downloads /absolute/download --gui | submit HTTPS_URL BASENAME SHA256 | status JOB_ID"
+    return 2

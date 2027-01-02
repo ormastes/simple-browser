@@ -10,6 +10,7 @@
 # Zero `rt_env_*` or `rt_process_*` calls; bounded to `std.common.*` and
 # `app.browser.browser_types`.
 
+use app.browser.download_queue.{browser_queue_submit, browser_queue_status}
 use std.common.binary_inspect.{percent_hex_encode_byte}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.encode.{sdn_encode_canonical}
@@ -486,7 +487,48 @@ impl BrowserDownloadManager:
         ))
         Ok(id)
 
+    # The durable provider owns retries and publication. Existing dl-* entries
+    # continue to use the local lifecycle below.
+    me enqueue_public(provider: text, url: text, name: text, digest: text) -> Result<text, text>:
+        if sanitize_download_filename(name) != name or not _is_safe_url(url):
+            return Err("unsafe public download")
+        val id = browser_queue_submit(provider, url, name, digest)
+        if id == "":
+            return Err("queue rejected download")
+        self.items.push(BrowserDownloadItem(
+            download_id: id, url: url, filename: name,
+            state: BrowserDownloadState.Queued, bytes_received: 0, total_bytes: 0,
+            expected_sha256: digest, actual_sha256: "", error_reason: ""
+        ))
+        Ok(id)
+
+    me refresh_public(provider: text, download_id: text) -> Result<BrowserDownloadItem, text>:
+        val idx = self._find_index(download_id)
+        if idx < 0 or download_id.starts_with("dl-"):
+            return Err("unknown queue job")
+        val state = browser_queue_status(provider, download_id)
+        if state == "":
+            return Err("queue unavailable")
+        val cur = self.items[idx]
+        var mapped = BrowserDownloadState.InProgress
+        if state == "queued":
+            mapped = BrowserDownloadState.Queued
+        elif state == "failed":
+            mapped = BrowserDownloadState.Failed
+        elif state == "published":
+            mapped = BrowserDownloadState.Completed
+        val updated = BrowserDownloadItem(
+            download_id: download_id, url: cur.url, filename: cur.filename,
+            state: mapped, bytes_received: 0, total_bytes: 0,
+            expected_sha256: cur.expected_sha256, actual_sha256: "",
+            error_reason: if state == "failed": "transfer failed" else: ""
+        )
+        self.items[idx] = updated
+        Ok(updated)
+
     me start(download_id: text) -> Result<BrowserDownloadItem, text>:
+        if not download_id.starts_with("dl-"):
+            return Err("shared jobs are owned by the download queue")
         val idx = self._find_index(download_id)
         if idx < 0:
             return Err("unknown download_id: {download_id}")
@@ -509,6 +551,8 @@ impl BrowserDownloadManager:
 
     @allow(primitive_api)  # bytes_received and total_bytes use i64
     me update_progress(download_id: text, bytes_received: i64, total_bytes: i64) -> Result<BrowserDownloadItem, text>:
+        if not download_id.starts_with("dl-"):
+            return Err("shared jobs are owned by the download queue")
         if bytes_received < 0:
             return Err("bytes_received cannot be negative")
         val idx = self._find_index(download_id)
@@ -533,6 +577,8 @@ impl BrowserDownloadManager:
         Ok(updated)
 
     me complete_with_text(download_id: text, payload_text: text) -> Result<BrowserDownloadItem, text>:
+        if not download_id.starts_with("dl-"):
+            return Err("shared jobs are owned by the download queue")
         val idx = self._find_index(download_id)
         if idx < 0:
             return Err("unknown download_id: {download_id}")
@@ -571,6 +617,8 @@ impl BrowserDownloadManager:
         Ok(completed)
 
     me fail(download_id: text, reason: text) -> Result<BrowserDownloadItem, text>:
+        if not download_id.starts_with("dl-"):
+            return Err("shared jobs are owned by the download queue")
         val idx = self._find_index(download_id)
         if idx < 0:
             return Err("unknown download_id: {download_id}")
@@ -593,6 +641,8 @@ impl BrowserDownloadManager:
         Ok(failed)
 
     me cancel(download_id: text) -> Result<BrowserDownloadItem, text>:
+        if not download_id.starts_with("dl-"):
+            return Err("shared jobs are owned by the download queue")
         val idx = self._find_index(download_id)
         if idx < 0:
             return Err("unknown download_id: {download_id}")
