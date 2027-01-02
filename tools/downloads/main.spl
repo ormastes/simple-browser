@@ -1,0 +1,5 @@
+use app.browser.download_queue.{browser_download_command}
+extern fn rt_get_args() -> [text]?
+
+fn main() -> i64:
+    return browser_download_command(rt_get_args() ?? [])
