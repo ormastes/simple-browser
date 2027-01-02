@@ -1,0 +1,94 @@
+# Standalone Linux provider. No URL, profile, shell command or extra
+# argument is forwarded from Simple Browser to the external desktop.
+extern fn rt_get_args() -> [text]?
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+extern fn umask(mask: i32) -> i32
+
+fn invoke(program: text, argv: [text]) -> bool:
+    val (outp, err, status) = rt_process_run(program, argv)
+    return status == 0
+
+fn valid_pin(pin: text) -> bool:
+    if pin.len() != 40:
+        return false
+    var i = 0
+    while i < 40:
+        if not "0123456789ABCDEF".contains(pin.substring(i, i + 1)):
+            return false
+        i = i + 1
+    return true
+
+fn stage(source: text, target: text) -> bool:
+    if not invoke("/usr/bin/test", ["-f", source]):
+        return false
+    return invoke("/usr/bin/cp", ["--", source, target])
+
+fn authenticate(dir: text, pin: text) -> bool:
+    val (records, diagnostic, status) = rt_process_run("/usr/bin/gpgv", ["--homedir", dir, "--keyring", dir + "/key.gpg", "--status-fd", "1", "--", dir + "/signature.asc", dir + "/browser.tar.xz"])
+    if status != 0:
+        return false
+    var valid = 0
+    for row in records.split("\n"):
+        if row.starts_with("[GNUPG:] VALIDSIG "):
+            if not row.ends_with(" " + pin):
+                return false
+            valid = valid + 1
+        if row.starts_with("[GNUPG:] EXP") or row.starts_with("[GNUPG:] REV"):
+            return false
+    return valid == 1
+
+fn launch(dir: text) -> i64:
+    val target = dir + "/install"
+    if not invoke("/usr/bin/mkdir", ["--", target]):
+        return 5
+    # Use a clean environment so TAR_OPTIONS and XZ_DEFAULTS cannot
+    # alter extraction. Only the authenticated private copy is opened.
+    if not invoke("/usr/bin/env", ["-i", "PATH=/usr/bin:/bin", "/usr/bin/tar", "--extract", "--xz", "--no-same-owner", "--no-same-permissions", "--file", dir + "/browser.tar.xz", "--directory", target]):
+        return 5
+    val desktop = target + "/tor-browser/start-tor-browser.desktop"
+    if not invoke("/usr/bin/test", ["-f", desktop]):
+        return 5
+    if invoke("/usr/bin/test", ["-L", desktop]):
+        return 5
+    if not invoke("/usr/bin/test", ["-x", desktop]):
+        return 5
+    print "External Tor Browser installation retained at {target}"
+    # The upstream desktop entry can use a relative interpreter path.
+    if not invoke("/usr/bin/env", ["-C", target + "/tor-browser", "./start-tor-browser.desktop"]):
+        return 6
+    return 0
+
+fn main() -> i64:
+    umask(63)
+    val args = rt_get_args() ?? []
+    if args.len() != 6 or (args[1] != "verify" and args[1] != "launch") or not valid_pin(args[3]):
+        print "Usage: browser-tor verify|launch KEYRING.gpg PRIMARY_FINGERPRINT ARCHIVE.tar.xz SIGNATURE.asc"
+        return 2
+    val (owner, err, rc) = rt_process_run("/usr/bin/id", ["-u"])
+    if rc != 0 or owner.trim() == "0":
+        print "Use an unprivileged desktop account"
+        return 3
+    val (profile, warning, code) = rt_process_run("/usr/bin/stat", ["-c", "%a:%u", "."])
+    if code != 0 or profile.trim() != "700:" + owner.trim():
+        print "Use an owner-only working directory (0700)"
+        return 3
+    val (path, diagnostic, status) = rt_process_run("/usr/bin/mktemp", ["-d", "./tor-install.XXXXXXXXXX"])
+    if status != 0 or not path.starts_with("./tor-install."):
+        print "Cannot create private staging directory"
+        return 3
+    val dir = path.trim()
+    var result = 3
+    if stage(args[2], dir + "/key.gpg") and stage(args[4], dir + "/browser.tar.xz") and stage(args[5], dir + "/signature.asc"):
+        result = 4
+        if authenticate(dir, args[3]):
+            print "Detached signature matched enrolled signer"
+            result = 0
+            if args[1] == "launch":
+                result = launch(dir)
+    invoke("/usr/bin/unlink", [dir + "/browser.tar.xz"])
+    invoke("/usr/bin/unlink", [dir + "/signature.asc"])
+    invoke("/usr/bin/unlink", [dir + "/key.gpg"])
+    invoke("/usr/bin/rmdir", [dir])
+    if result != 0:
+        print "Tor Browser provider failed ({result})"
+    return result
