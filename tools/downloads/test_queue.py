@@ -54,6 +54,13 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Peer) as
     job = browser("submit", url, "fixture.bin", digest)
     assert re.fullmatch("[0-9a-f]{32}", job), job
     assert browser("status", job) == "queued"
+    for action, state in [("pause", "paused"), ("resume", "queued")]:
+        subprocess.run([provider, action, job], timeout=5, check=True)
+        assert browser("status", job) == state
+    other = browser("submit", url, "cancel.bin", digest)
+    subprocess.run([provider, "cancel", other], timeout=5, check=True)
+    assert browser("status", other) == "cancelled"
+    assert not Path("cancel.bin").exists()
     subprocess.run([provider, "run", job], timeout=15, check=True)
     assert browser("status", job) == "published"
     assert Path("fixture.bin").read_bytes() == payload

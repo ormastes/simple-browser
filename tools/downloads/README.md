@@ -30,5 +30,9 @@ credentials or private path data. Query strings and fragments are rejected.
 No cookies or authorization headers are transferred. Neither Tor nor private
 browsing profiles are connected to this adapter.
 
+Use a SimpleOS provider with queue controls (5adf7bee or later) for the
+pause, resume and cancellation integration test. Browser reports these
+states for the same ID. Issue the controls through download.
+
 Run `python3 tools/downloads/test_queue.py ./browser-downloads /absolute/download`
 with OpenSSL installed to exercise an isolated loopback HTTPS download.

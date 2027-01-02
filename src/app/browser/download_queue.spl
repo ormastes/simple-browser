@@ -31,6 +31,8 @@ pub fn browser_queue_status(provider: text, id: text) -> text:
     val state = reply.trim()
     if code != 0:
         return ""
+    if state == "paused" or state == "pausing" or state == "cancelling" or state == "cancelled":
+        return state
     if state == "queued" or state == "transferring" or state == "verifying" or state == "published" or state == "failed":
         return state
     return ""
