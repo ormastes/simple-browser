@@ -414,6 +414,9 @@ pub enum BrowserDownloadState:
     Completed
     Failed
     Canceled
+    Pausing
+    Paused
+    Cancelling
 
 @allow(primitive_api)  # byte counts use i64
 pub struct BrowserDownloadItem:
@@ -515,6 +518,14 @@ impl BrowserDownloadManager:
             mapped = BrowserDownloadState.Queued
         elif state == "failed":
             mapped = BrowserDownloadState.Failed
+        elif state == "paused":
+            mapped = BrowserDownloadState.Paused
+        elif state == "pausing":
+            mapped = BrowserDownloadState.Pausing
+        elif state == "cancelling":
+            mapped = BrowserDownloadState.Cancelling
+        elif state == "cancelled":
+            mapped = BrowserDownloadState.Canceled
         elif state == "published":
             mapped = BrowserDownloadState.Completed
         val updated = BrowserDownloadItem(
